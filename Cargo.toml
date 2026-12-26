@@ -1,0 +1,11 @@
+[package]
+name = "n64-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Emulador de Nintendo 64 para Android, escrito em Rust"
+license = "GPL-2.0-or-later"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]

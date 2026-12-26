@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+# ROMs de jogos nunca vão para o repositório
+*.z64
+*.v64
+*.n64
+*.rom
