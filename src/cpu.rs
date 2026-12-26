@@ -146,6 +146,10 @@ pub struct Cpu {
     pub cop0: [u32; 32],
     pub fpr: [u64; 32],
     pub fcr31: u32,
+    /// A instrução anterior foi um desvio (a atual está no delay slot).
+    pub delay: bool,
+    /// Count incrementa a cada 2 instruções, como no hardware.
+    count_phase: bool,
     pub bus: Bus,
 }
 
@@ -166,6 +170,8 @@ impl Cpu {
             cop0: [0; 32],
             fpr: [0; 32],
             fcr31: 0,
+            delay: false,
+            count_phase: false,
             bus,
         }
     }
@@ -183,6 +189,12 @@ impl Cpu {
 
     /// Executa uma instrução.
     pub fn step(&mut self) -> Result<(), CpuError> {
+        self.tick_count();
+        if self.interrupt_pending() {
+            self.take_interrupt();
+            return Ok(());
+        }
+
         let addr = self.pc;
         let instr = self.bus.read32(addr);
 
@@ -190,7 +202,47 @@ impl Cpu {
         self.pc = self.next_pc;
         self.next_pc = self.next_pc.wrapping_add(4);
 
-        self.execute(addr, instr)
+        let branch = is_branch(instr);
+        let result = self.execute(addr, instr);
+        self.delay = branch;
+        result
+    }
+
+    /// Incrementa Count a cada duas instruções e marca IP7 quando Count == Compare.
+    fn tick_count(&mut self) {
+        self.count_phase = !self.count_phase;
+        if self.count_phase {
+            self.cop0[9] = self.cop0[9].wrapping_add(1);
+            if self.cop0[9] == self.cop0[11] {
+                self.cop0[13] |= 1 << 15;
+            }
+        }
+    }
+
+    /// Há interrupção habilitada e pendente? (IE = 1, EXL = 0, ERL = 0, IP & IM != 0)
+    fn interrupt_pending(&self) -> bool {
+        let status = self.cop0[12];
+        let cause = self.cop0[13];
+        let enabled = status & 1 != 0 && status & 0x6 == 0;
+        enabled && (cause & status & 0xFF00) != 0
+    }
+
+    /// Entra no tratamento de interrupção (código 0) pelo vetor geral.
+    fn take_interrupt(&mut self) {
+        let pc = self.pc;
+        if self.delay {
+            self.cop0[14] = pc.wrapping_sub(4); // EPC aponta para o desvio
+            self.cop0[13] |= 1 << 31;           // BD
+        } else {
+            self.cop0[14] = pc;
+            self.cop0[13] &= !(1 << 31);
+        }
+        self.cop0[13] &= !0x7C;                 // ExcCode = 0 (interrupção)
+        self.cop0[12] |= 0x2;                   // EXL
+        let vector = if self.cop0[12] & (1 << 22) != 0 { 0xBFC0_0380 } else { 0x8000_0180 };
+        self.pc = vector;
+        self.next_pc = vector.wrapping_add(4);
+        self.delay = false;
     }
 
     /// Executa `n` instruções ou para no primeiro erro.
@@ -463,13 +515,21 @@ impl Cpu {
             // COP0
             0x10 => match rs {
                 0x00 => self.set_reg(rt, sext32(self.cop0[rd as usize])), // MFC0
-                0x04 => self.cop0[rd as usize] = rt32,                    // MTC0
+                0x04 => {
+                    // MTC0
+                    self.cop0[rd as usize] = rt32;
+                    if rd == 11 {
+                        self.cop0[13] &= !(1 << 15); // escrever em Compare limpa IP7
+                    }
+                }
                 0x10 => match funct {
                     0x18 => {
                         // ERET: volta ao EPC sem delay slot
                         let epc = self.cop0[14];
+                        self.cop0[12] &= !0x2; // limpa EXL
                         self.pc = epc;
                         self.next_pc = epc.wrapping_add(4);
+                        self.delay = false;
                     }
                     0x01 | 0x02 | 0x06 | 0x08 => {} // TLBR, TLBWI, TLBWR, TLBP (sem TLB ainda)
                     _ => return Err(unimpl),
@@ -597,6 +657,16 @@ impl Cpu {
             _ => return Err(unimpl),
         }
         Ok(())
+    }
+}
+
+/// Indica se a instrução é um desvio (com delay slot).
+fn is_branch(instr: u32) -> bool {
+    match instr >> 26 {
+        0x01 | 0x02 | 0x03 | 0x04..=0x07 | 0x14..=0x17 => true,
+        0x00 => matches!(instr & 0x3F, 0x08 | 0x09),
+        0x11 => (instr >> 21) & 31 == 8,
+        _ => false,
     }
 }
 
@@ -760,6 +830,18 @@ mod tests {
         cpu.run(5).unwrap();
         assert_eq!(cpu.gpr[10], (-3i64) as u64);
         assert_eq!(cpu.gpr[11], (-1i64) as u64);
+    }
+
+    #[test]
+    fn timer_interrupt_is_taken_when_enabled() {
+        let program = [NOP; 16];
+        let mut cpu = cpu_with(&program);
+        cpu.cop0[12] = 0x8000 | 1; // IM7 + IE
+        cpu.cop0[11] = 3;          // Compare
+        cpu.run(20).unwrap();
+        assert_ne!(cpu.cop0[12] & 0x2, 0, "EXL deve estar setado após a interrupção");
+        assert!((0x8000_0000..0x8000_0040).contains(&cpu.cop0[14]), "EPC dentro do programa");
+        assert_eq!(cpu.cop0[13] & 0x7C, 0, "ExcCode deve ser 0 (interrupção)");
     }
 
     #[test]
