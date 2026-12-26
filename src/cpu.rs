@@ -11,6 +11,8 @@ pub struct Bus {
     pub rom: Vec<u8>,
     pi_dram: u32,
     pi_cart: u32,
+    /// Registro de acessos a registradores de hardware (diagnóstico): (endereço físico, valor, escrita)
+    pub hw_log: std::cell::RefCell<Vec<(u32, u32, bool)>>,
 }
 
 const PI_BASE: usize = 0x0460_0000;
@@ -24,6 +26,7 @@ impl Bus {
             rom: Vec::new(),
             pi_dram: 0,
             pi_cart: 0,
+            hw_log: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -34,12 +37,21 @@ impl Bus {
 
     pub fn read32(&self, addr: u32) -> u32 {
         let p = Self::phys(addr);
-        if (PI_BASE..PI_BASE + 0x20).contains(&p) {
-            return match p - PI_BASE {
-                0x00 => self.pi_dram,
-                0x04 => self.pi_cart,
+        if (0x0300_0000..0x0480_0000).contains(&p) {
+            let v = match p {
+                _ if (PI_BASE..PI_BASE + 0x20).contains(&p) => match p - PI_BASE {
+                    0x00 => self.pi_dram,
+                    0x04 => self.pi_cart,
+                    _ => 0,
+                },
                 _ => 0,
             };
+            // Diagnóstico: registra leituras de hardware (só quando o log estiver ativo).
+            let mut log = self.hw_log.borrow_mut();
+            if log.len() < 100_000 {
+                log.push((p as u32, v, false));
+            }
+            return v;
         }
         match self.rdram.get(p..p + 4) {
             Some(b) => u32::from_be_bytes(b.try_into().unwrap()),

@@ -26,6 +26,17 @@ fn main() {
         *pcs.entry(cpu.pc).or_insert(0) += 1;
         cpu.step().unwrap();
     }
+    let log = cpu.bus.hw_log.borrow();
+    println!("leituras de hardware registradas: {}", log.len());
+    let mut seen: BTreeMap<u32, (usize, u32)> = BTreeMap::new();
+    for (a, v, _) in log.iter() {
+        let e = seen.entry(*a).or_insert((0, *v));
+        e.0 += 1;
+        e.1 = *v;
+    }
+    for (a, (n, v)) in &seen {
+        println!("  0x{:08X} lido {:6}x, último valor 0x{:08X}", a, n, v);
+    }
     println!("PCs mais executados (endereço, vezes):");
     let mut v: Vec<_> = pcs.into_iter().collect();
     v.sort_by(|a, b| b.1.cmp(&a.1));
