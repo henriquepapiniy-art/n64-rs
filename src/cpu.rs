@@ -11,11 +11,12 @@ pub struct Bus {
     pub rom: Vec<u8>,
     pi_dram: u32,
     pi_cart: u32,
+    pub hw: crate::hw::Hw,
     /// Registro de acessos a registradores de hardware (diagnóstico): (endereço físico, valor, escrita)
     pub hw_log: std::cell::RefCell<Vec<(u32, u32, bool)>>,
 }
 
-const PI_BASE: usize = 0x0460_0000;
+
 
 pub const RDRAM_SIZE: usize = 8 * 1024 * 1024;
 
@@ -26,6 +27,7 @@ impl Bus {
             rom: Vec::new(),
             pi_dram: 0,
             pi_cart: 0,
+            hw: crate::hw::Hw::new(),
             hw_log: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -37,16 +39,12 @@ impl Bus {
 
     pub fn read32(&self, addr: u32) -> u32 {
         let p = Self::phys(addr);
-        if (0x0300_0000..0x0480_0000).contains(&p) {
+        if (0x0400_0000..0x0490_0000).contains(&p) || (0x1FC0_07C0..0x1FC0_0800).contains(&p) {
             let v = match p {
-                _ if (PI_BASE..PI_BASE + 0x20).contains(&p) => match p - PI_BASE {
-                    0x00 => self.pi_dram,
-                    0x04 => self.pi_cart,
-                    _ => 0,
-                },
-                _ => 0,
+                0x0460_0000 => self.pi_dram,
+                0x0460_0004 => self.pi_cart,
+                _ => self.hw.read(p as u32),
             };
-            // Diagnóstico: registra leituras de hardware (só quando o log estiver ativo).
             let mut log = self.hw_log.borrow_mut();
             if log.len() < 100_000 {
                 log.push((p as u32, v, false));
@@ -61,12 +59,16 @@ impl Bus {
 
     pub fn write32(&mut self, addr: u32, value: u32) {
         let p = Self::phys(addr);
-        if (PI_BASE..PI_BASE + 0x20).contains(&p) {
-            match p - PI_BASE {
-                0x00 => self.pi_dram = value & 0x00FF_FFFF,
-                0x04 => self.pi_cart = value,
-                0x08 => self.pi_dma_cart_to_ram(value),
-                _ => {} // WR_LEN (RAM -> cartucho), STATUS, etc.: ignorados
+        if (0x0400_0000..0x0490_0000).contains(&p) || (0x1FC0_07C0..0x1FC0_0800).contains(&p) {
+            match p {
+                0x0460_0000 => self.pi_dram = value & 0x00FF_FFFF,
+                0x0460_0004 => self.pi_cart = value,
+                // WR_LEN no hardware: cartucho -> RDRAM.
+                0x0460_000C => {
+                    self.pi_dma_cart_to_ram(value);
+                    self.hw.schedule(crate::hw::INTR_PI, 1_000);
+                }
+                _ => self.hw.write(p as u32, value, &mut self.rdram),
             }
             return;
         }
@@ -115,7 +117,7 @@ impl Bus {
         }
     }
 
-    /// DMA do PI: copia `len + 1` bytes da ROM para a RDRAM (RD_LEN).
+    /// DMA do PI: copia `len + 1` bytes da ROM para a RDRAM (PI_WR_LEN).
     fn pi_dma_cart_to_ram(&mut self, len_minus_1: u32) {
         let len = len_minus_1 as usize + 1;
         let src = self.pi_cart.wrapping_sub(0x1000_0000) as usize;
@@ -202,6 +204,13 @@ impl Cpu {
     /// Executa uma instrução.
     pub fn step(&mut self) -> Result<(), CpuError> {
         self.tick_count();
+        self.bus.hw.tick();
+        // IP2 = linha de interrupção do RCP (MI).
+        if self.bus.hw.irq() {
+            self.cop0[13] |= 1 << 10;
+        } else {
+            self.cop0[13] &= !(1 << 10);
+        }
         if self.interrupt_pending() {
             self.take_interrupt();
             return Ok(());
@@ -456,7 +465,7 @@ impl Cpu {
                         self.hi = rs_v % rt_v;
                     }
                 }
-                0x21 => self.set_reg(rd, sext32(rs32.wrapping_add(rt32))), // ADDU
+                0x20 | 0x21 => self.set_reg(rd, sext32(rs32.wrapping_add(rt32))), // ADD, ADDU (sem exceção de overflow)
                 0x22 => self.set_reg(rd, sext32(rs32.wrapping_sub(rt32))), // SUB
                 0x23 => self.set_reg(rd, sext32(rs32.wrapping_sub(rt32))), // SUBU
                 0x24 => self.set_reg(rd, rs_v & rt_v),                     // AND
