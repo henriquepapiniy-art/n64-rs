@@ -13,6 +13,10 @@ fn main() {
     let len = (RDRAM_SIZE - phys).min(0x100000).min(rom.data.len() - 0x1000);
     bus.rdram[phys..phys + len].copy_from_slice(&rom.data[0x1000..0x1000 + len]);
     let mut cpu = Cpu::new(bus);
+    // Estado que o IPL3 real deixa pronto: tamanho da RDRAM em s6 e na área os_boot_config.
+    cpu.gpr[22] = 0x0080_0000;
+    cpu.bus.write32(0x8000_0300, 1);          // osTvType: NTSC
+    cpu.bus.write32(0x8000_0318, 0x0080_0000); // osMemSize: 8 MiB
     cpu.pc = boot;
     cpu.next_pc = boot.wrapping_add(4);
     cpu.run(2_000_000).unwrap();
