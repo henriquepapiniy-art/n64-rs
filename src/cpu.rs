@@ -105,6 +105,9 @@ pub struct Cpu {
     pub pc: u32,
     /// Endereço da próxima instrução (usado para o delay slot de branches).
     pub next_pc: u32,
+    pub cop0: [u32; 32],
+    pub fpr: [u64; 32],
+    pub fcr31: u32,
     pub bus: Bus,
 }
 
@@ -122,6 +125,9 @@ impl Cpu {
             lo: 0,
             pc: 0x8000_0000,
             next_pc: 0x8000_0004,
+            cop0: [0; 32],
+            fpr: [0; 32],
+            fcr31: 0,
             bus,
         }
     }
@@ -165,6 +171,70 @@ impl Cpu {
             self.pc = addr.wrapping_add(8);
             self.next_pc = addr.wrapping_add(12);
         }
+    }
+
+    /// Aritmética e comparação de ponto flutuante (fmt: 0x10 = S, 0x11 = D, 0x14 = W).
+    fn cop1_fmt(&mut self, fmt: u32, funct: u32, fd: u32, fs: u32, ft: u32) -> Result<(), CpuError> {
+        let fs_s = f32::from_bits(self.fpr[fs as usize] as u32);
+        let ft_s = f32::from_bits(self.fpr[ft as usize] as u32);
+        let fs_d = f64::from_bits(self.fpr[fs as usize]);
+        let ft_d = f64::from_bits(self.fpr[ft as usize]);
+        let fs_w = self.fpr[fs as usize] as u32 as i32;
+        let fd_u = fd as usize;
+
+        // Comparação C.cond (funct 0x30..0x3F): cond = funct & 7.
+        if funct & 0x30 == 0x30 {
+            let (less, equal, unordered) = match fmt {
+                0x10 => (fs_s < ft_s, fs_s == ft_s, fs_s.is_nan() || ft_s.is_nan()),
+                _ => (fs_d < ft_d, fs_d == ft_d, fs_d.is_nan() || ft_d.is_nan()),
+            };
+            let cond = funct & 7;
+            let flag = (cond & 4 != 0 && less) || (cond & 2 != 0 && equal) || (cond & 1 != 0 && unordered);
+            if flag {
+                self.fcr31 |= 1 << 23;
+            } else {
+                self.fcr31 &= !(1 << 23);
+            }
+            return Ok(());
+        }
+
+        match (fmt, funct) {
+            // Single
+            (0x10, 0x00) => self.fpr[fd_u] = (fs_s + ft_s).to_bits() as u64,
+            (0x10, 0x01) => self.fpr[fd_u] = (fs_s - ft_s).to_bits() as u64,
+            (0x10, 0x02) => self.fpr[fd_u] = (fs_s * ft_s).to_bits() as u64,
+            (0x10, 0x03) => self.fpr[fd_u] = (fs_s / ft_s).to_bits() as u64,
+            (0x10, 0x04) => self.fpr[fd_u] = fs_s.sqrt().to_bits() as u64,
+            (0x10, 0x05) => self.fpr[fd_u] = fs_s.abs().to_bits() as u64,
+            (0x10, 0x06) => self.fpr[fd_u] = self.fpr[fs as usize] as u32 as u64,
+            (0x10, 0x07) => self.fpr[fd_u] = (-fs_s).to_bits() as u64,
+            (0x10, 0x21) => self.fpr[fd_u] = (fs_s as f64).to_bits(),
+            (0x10, 0x24) => self.fpr[fd_u] = (fs_s.round_ties_even() as i32) as u32 as u64,
+            (0x10, 0x0D) => self.fpr[fd_u] = (fs_s.trunc() as i32) as u32 as u64,
+            (0x10, 0x0C) => self.fpr[fd_u] = (fs_s.round_ties_even() as i32) as u32 as u64,
+            (0x10, 0x0E) => self.fpr[fd_u] = (fs_s.ceil() as i32) as u32 as u64,
+            (0x10, 0x0F) => self.fpr[fd_u] = (fs_s.floor() as i32) as u32 as u64,
+            // Double
+            (0x11, 0x00) => self.fpr[fd_u] = (fs_d + ft_d).to_bits(),
+            (0x11, 0x01) => self.fpr[fd_u] = (fs_d - ft_d).to_bits(),
+            (0x11, 0x02) => self.fpr[fd_u] = (fs_d * ft_d).to_bits(),
+            (0x11, 0x03) => self.fpr[fd_u] = (fs_d / ft_d).to_bits(),
+            (0x11, 0x04) => self.fpr[fd_u] = fs_d.sqrt().to_bits(),
+            (0x11, 0x05) => self.fpr[fd_u] = fs_d.abs().to_bits(),
+            (0x11, 0x06) => self.fpr[fd_u] = self.fpr[fs as usize],
+            (0x11, 0x07) => self.fpr[fd_u] = (-fs_d).to_bits(),
+            (0x11, 0x20) => self.fpr[fd_u] = (fs_d as f32).to_bits() as u64,
+            (0x11, 0x24) => self.fpr[fd_u] = (fs_d.round_ties_even() as i32) as u32 as u64,
+            (0x11, 0x0D) => self.fpr[fd_u] = (fs_d.trunc() as i32) as u32 as u64,
+            (0x11, 0x0C) => self.fpr[fd_u] = (fs_d.round_ties_even() as i32) as u32 as u64,
+            (0x11, 0x0E) => self.fpr[fd_u] = (fs_d.ceil() as i32) as u32 as u64,
+            (0x11, 0x0F) => self.fpr[fd_u] = (fs_d.floor() as i32) as u32 as u64,
+            // Word (inteiro)
+            (0x14, 0x20) => self.fpr[fd_u] = (fs_w as f32).to_bits() as u64,
+            (0x14, 0x21) => self.fpr[fd_u] = (fs_w as f64).to_bits(),
+            _ => return Err(CpuError::UnimplementedInstruction { pc: 0, instr: 0 }),
+        }
+        Ok(())
     }
 
     fn execute(&mut self, addr: u32, instr: u32) -> Result<(), CpuError> {
@@ -352,6 +422,66 @@ impl Cpu {
             0x2B => self.bus.write32(ea, rt32),                               // SW
             0x3F => self.bus.write64(ea, rt_v),                               // SD
             0x2F => {}                                                        // CACHE (ignorado)
+            // COP0
+            0x10 => match rs {
+                0x00 => self.set_reg(rt, sext32(self.cop0[rd as usize])), // MFC0
+                0x04 => self.cop0[rd as usize] = rt32,                    // MTC0
+                0x10 => match funct {
+                    0x18 => {
+                        // ERET: volta ao EPC sem delay slot
+                        let epc = self.cop0[14];
+                        self.pc = epc;
+                        self.next_pc = epc.wrapping_add(4);
+                    }
+                    0x01 | 0x02 | 0x06 | 0x08 => {} // TLBR, TLBWI, TLBWR, TLBP (sem TLB ainda)
+                    _ => return Err(unimpl),
+                },
+                _ => return Err(unimpl),
+            },
+            // COP1
+            0x11 => match rs {
+                0x00 => self.set_reg(rt, sext32(self.fpr[rd as usize] as u32)), // MFC1
+                0x01 => self.set_reg(rt, self.fpr[rd as usize]),                // DMFC1
+                0x02 => self.set_reg(rt, sext32(if rd == 31 { self.fcr31 } else { 0 })), // CFC1
+                0x04 => self.fpr[rd as usize] = rt32 as u64,                    // MTC1
+                0x05 => self.fpr[rd as usize] = rt_v,                           // DMTC1
+                0x06 => {
+                    if rd == 31 {
+                        self.fcr31 = rt32; // CTC1
+                    }
+                }
+                0x08 => {
+                    // BC1F / BC1T / BC1FL / BC1TL
+                    let cond = self.fcr31 & (1 << 23) != 0;
+                    let likely = rt & 2 != 0;
+                    let want = rt & 1 != 0;
+                    self.branch(addr, cond == want, likely, simm);
+                }
+                0x10 | 0x11 | 0x14 => {
+                    // fmt, funct, fd = sa, fs = rd, ft = rt
+                    if self.cop1_fmt(rs, funct, sa, rd, rt).is_err() {
+                        return Err(unimpl);
+                    }
+                }
+                _ => return Err(unimpl),
+            },
+            // COP1X (acessos indexados)
+            0x13 => {
+                let fd = sa;
+                let fs = rd;
+                let a = rs_v.wrapping_add(rt_v) as u32;
+                match funct {
+                    0x00 => self.fpr[fd as usize] = self.bus.read32(a) as u64, // LWXC1
+                    0x01 => self.fpr[fd as usize] = self.bus.read64(a),        // LDXC1
+                    0x08 => self.bus.write32(a, self.fpr[fs as usize] as u32), // SWXC1
+                    0x09 => self.bus.write64(a, self.fpr[fs as usize]),        // SDXC1
+                    _ => return Err(unimpl),
+                }
+            }
+            0x31 => self.fpr[rt as usize] = self.bus.read32(ea) as u64, // LWC1
+            0x35 => self.fpr[rt as usize] = self.bus.read64(ea),        // LDC1
+            0x39 => self.bus.write32(ea, self.fpr[rt as usize] as u32), // SWC1
+            0x3D => self.bus.write64(ea, self.fpr[rt as usize]),        // SDC1
             0x33 => {}                                                        // PREF (ignorado)
             // Acessos não alinhados (LWL, LWR, SWL, SWR, LDL, LDR, SDL, SDR)
             0x22 => {
@@ -596,12 +726,12 @@ mod tests {
 
     #[test]
     fn unknown_opcode_returns_error() {
-        let mut cpu = cpu_with(&[0x4C00_0000]);
+        let mut cpu = cpu_with(&[0xF800_0000]);
         assert_eq!(
             cpu.step(),
             Err(CpuError::UnimplementedInstruction {
                 pc: 0x8000_0000,
-                instr: 0x4C00_0000
+                instr: 0xF800_0000
             })
         );
     }

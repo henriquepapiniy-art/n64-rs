@@ -13,7 +13,8 @@ fn main() {
     let len = (RDRAM_SIZE - 0x400).min(rom.data.len() - 0x1000);
     bus.rdram[0x400..0x400 + len].copy_from_slice(&rom.data[0x1000..0x1000 + len]);
 
-    let entry = rom.header.entry_point;
+    // Começa no código de boot (IPL3 em 0x8000_0400); o entry point do header aponta para código comprimido.
+    let entry: u32 = 0x8000_0400;
     let mut cpu = Cpu::new(bus);
     cpu.pc = entry;
     cpu.next_pc = entry.wrapping_add(4);
