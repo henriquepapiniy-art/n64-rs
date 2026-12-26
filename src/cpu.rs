@@ -140,6 +140,10 @@ impl Cpu {
                     // JR
                     self.next_pc = self.reg(rs) as u32;
                 }
+                0x2D => {
+                    // DADDU
+                    self.set_reg(rd, self.reg(rs).wrapping_add(self.reg(rt)));
+                }
                 0x21 => {
                     // ADDU
                     let v = (self.reg(rs) as u32).wrapping_add(self.reg(rt) as u32);
@@ -171,6 +175,14 @@ impl Cpu {
                 if self.reg(rs) != self.reg(rt) {
                     self.next_pc = addr.wrapping_add(4).wrapping_add((simm << 2) as u32);
                 }
+            }
+            0x18 => {
+                // DADDI (sem exceção de overflow por enquanto)
+                self.set_reg(rt, self.reg(rs).wrapping_add(simm as i64 as u64));
+            }
+            0x19 => {
+                // DADDIU
+                self.set_reg(rt, self.reg(rs).wrapping_add(simm as i64 as u64));
             }
             0x09 => {
                 // ADDIU
