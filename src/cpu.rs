@@ -38,6 +38,46 @@ impl Bus {
         }
     }
 
+    pub fn read8(&self, addr: u32) -> u8 {
+        self.rdram.get(Self::phys(addr)).copied().unwrap_or(0)
+    }
+
+    pub fn read16(&self, addr: u32) -> u16 {
+        let p = Self::phys(addr);
+        match self.rdram.get(p..p + 2) {
+            Some(b) => u16::from_be_bytes(b.try_into().unwrap()),
+            None => 0,
+        }
+    }
+
+    pub fn read64(&self, addr: u32) -> u64 {
+        let p = Self::phys(addr);
+        match self.rdram.get(p..p + 8) {
+            Some(b) => u64::from_be_bytes(b.try_into().unwrap()),
+            None => 0,
+        }
+    }
+
+    pub fn write8(&mut self, addr: u32, value: u8) {
+        if let Some(b) = self.rdram.get_mut(Self::phys(addr)) {
+            *b = value;
+        }
+    }
+
+    pub fn write16(&mut self, addr: u32, value: u16) {
+        let p = Self::phys(addr);
+        if let Some(b) = self.rdram.get_mut(p..p + 2) {
+            b.copy_from_slice(&value.to_be_bytes());
+        }
+    }
+
+    pub fn write64(&mut self, addr: u32, value: u64) {
+        let p = Self::phys(addr);
+        if let Some(b) = self.rdram.get_mut(p..p + 8) {
+            b.copy_from_slice(&value.to_be_bytes());
+        }
+    }
+
     /// Copia palavras de 32 bits (big-endian) para a memória a partir de `addr`.
     pub fn load_words(&mut self, addr: u32, words: &[u32]) {
         for (i, w) in words.iter().enumerate() {
@@ -117,6 +157,16 @@ impl Cpu {
         Ok(())
     }
 
+    /// Desvio condicional. Com `likely`, se não for tomado, anula o delay slot.
+    fn branch(&mut self, addr: u32, cond: bool, likely: bool, offset: i32) {
+        if cond {
+            self.next_pc = addr.wrapping_add(4).wrapping_add((offset << 2) as u32);
+        } else if likely {
+            self.pc = addr.wrapping_add(8);
+            self.next_pc = addr.wrapping_add(12);
+        }
+    }
+
     fn execute(&mut self, addr: u32, instr: u32) -> Result<(), CpuError> {
         let op = instr >> 26;
         let rs = (instr >> 21) & 31;
@@ -126,89 +176,257 @@ impl Cpu {
         let funct = instr & 0x3F;
         let imm = instr & 0xFFFF;
         let simm = imm as u16 as i16 as i32;
+        let uimm = imm as u64;
         let target = instr & 0x03FF_FFFF;
+
+        let rs_v = self.reg(rs);
+        let rt_v = self.reg(rt);
+        let rs32 = rs_v as u32;
+        let rt32 = rt_v as u32;
+        let ea = rs32.wrapping_add(simm as u32);
+        let unimpl = CpuError::UnimplementedInstruction { pc: addr, instr };
 
         match op {
             // SPECIAL
             0x00 => match funct {
-                0x00 => {
-                    // SLL (NOP quando rd = rt = 0 e sa = 0)
-                    let v = (self.reg(rt) as u32) << sa;
-                    self.set_reg(rd, sext32(v));
+                0x00 => self.set_reg(rd, sext32(rt32 << sa)), // SLL (NOP com rd = rt = 0)
+                0x02 => self.set_reg(rd, sext32(rt32 >> sa)), // SRL
+                0x03 => self.set_reg(rd, sext32(((rt32 as i32) >> sa) as u32)), // SRA
+                0x04 => self.set_reg(rd, sext32(rt32 << (rs32 & 31))), // SLLV
+                0x06 => self.set_reg(rd, sext32(rt32 >> (rs32 & 31))), // SRLV
+                0x07 => self.set_reg(rd, sext32(((rt32 as i32) >> (rs32 & 31)) as u32)), // SRAV
+                0x08 => self.next_pc = rs32, // JR
+                0x09 => {
+                    // JALR
+                    let t = rs32;
+                    self.set_reg(rd, sext32(addr.wrapping_add(8)));
+                    self.next_pc = t;
                 }
-                0x08 => {
-                    // JR
-                    self.next_pc = self.reg(rs) as u32;
+                0x0F => {} // SYNC
+                0x10 => self.set_reg(rd, self.hi), // MFHI
+                0x11 => self.hi = rs_v,            // MTHI
+                0x12 => self.set_reg(rd, self.lo), // MFLO
+                0x13 => self.lo = rs_v,            // MTLO
+                0x14 => self.set_reg(rd, rt_v << (rs_v & 63)), // DSLLV
+                0x16 => self.set_reg(rd, rt_v >> (rs_v & 63)), // DSRLV
+                0x17 => self.set_reg(rd, ((rt_v as i64) >> (rs_v & 63)) as u64), // DSRAV
+                0x18 => {
+                    // MULT
+                    let p = (rs32 as i32 as i64) * (rt32 as i32 as i64);
+                    self.lo = sext32(p as u32);
+                    self.hi = sext32((p >> 32) as u32);
                 }
-                0x2D => {
-                    // DADDU
-                    self.set_reg(rd, self.reg(rs).wrapping_add(self.reg(rt)));
+                0x19 => {
+                    // MULTU
+                    let p = (rs32 as u64) * (rt32 as u64);
+                    self.lo = sext32(p as u32);
+                    self.hi = sext32((p >> 32) as u32);
                 }
-                0x21 => {
-                    // ADDU
-                    let v = (self.reg(rs) as u32).wrapping_add(self.reg(rt) as u32);
-                    self.set_reg(rd, sext32(v));
+                0x1A => {
+                    // DIV
+                    let a = rs32 as i32;
+                    let b = rt32 as i32;
+                    if b == 0 {
+                        self.lo = if a < 0 { 1 } else { u64::MAX };
+                        self.hi = sext32(a as u32);
+                    } else if a == i32::MIN && b == -1 {
+                        self.lo = sext32(a as u32);
+                        self.hi = 0;
+                    } else {
+                        self.lo = sext32((a / b) as u32);
+                        self.hi = sext32((a % b) as u32);
+                    }
                 }
-                0x25 => {
-                    // OR
-                    self.set_reg(rd, self.reg(rs) | self.reg(rt));
+                0x1B => {
+                    // DIVU
+                    if rt32 == 0 {
+                        self.lo = u64::MAX;
+                        self.hi = sext32(rs32);
+                    } else {
+                        self.lo = sext32(rs32 / rt32);
+                        self.hi = sext32(rs32 % rt32);
+                    }
                 }
-                _ => return Err(CpuError::UnimplementedInstruction { pc: addr, instr }),
+                0x1C => {
+                    // DMULT
+                    let p = (rs_v as i64 as i128) * (rt_v as i64 as i128);
+                    self.lo = p as u64;
+                    self.hi = (p >> 64) as u64;
+                }
+                0x1D => {
+                    // DMULTU
+                    let p = (rs_v as u128) * (rt_v as u128);
+                    self.lo = p as u64;
+                    self.hi = (p >> 64) as u64;
+                }
+                0x1E => {
+                    // DDIV
+                    let a = rs_v as i64;
+                    let b = rt_v as i64;
+                    if b == 0 {
+                        self.lo = if a < 0 { 1 } else { u64::MAX };
+                        self.hi = a as u64;
+                    } else if a == i64::MIN && b == -1 {
+                        self.lo = a as u64;
+                        self.hi = 0;
+                    } else {
+                        self.lo = (a / b) as u64;
+                        self.hi = (a % b) as u64;
+                    }
+                }
+                0x1F => {
+                    // DDIVU
+                    if rt_v == 0 {
+                        self.lo = u64::MAX;
+                        self.hi = rs_v;
+                    } else {
+                        self.lo = rs_v / rt_v;
+                        self.hi = rs_v % rt_v;
+                    }
+                }
+                0x21 => self.set_reg(rd, sext32(rs32.wrapping_add(rt32))), // ADDU
+                0x22 => self.set_reg(rd, sext32(rs32.wrapping_sub(rt32))), // SUB
+                0x23 => self.set_reg(rd, sext32(rs32.wrapping_sub(rt32))), // SUBU
+                0x24 => self.set_reg(rd, rs_v & rt_v),                     // AND
+                0x25 => self.set_reg(rd, rs_v | rt_v),                     // OR
+                0x26 => self.set_reg(rd, rs_v ^ rt_v),                     // XOR
+                0x27 => self.set_reg(rd, !(rs_v | rt_v)),                  // NOR
+                0x2A => self.set_reg(rd, ((rs_v as i64) < (rt_v as i64)) as u64), // SLT
+                0x2B => self.set_reg(rd, (rs_v < rt_v) as u64),            // SLTU
+                0x2C | 0x2D => self.set_reg(rd, rs_v.wrapping_add(rt_v)),  // DADD, DADDU
+                0x2E | 0x2F => self.set_reg(rd, rs_v.wrapping_sub(rt_v)),  // DSUB, DSUBU
+                0x38 => self.set_reg(rd, rt_v << sa),                      // DSLL
+                0x3A => self.set_reg(rd, rt_v >> sa),                      // DSRL
+                0x3B => self.set_reg(rd, ((rt_v as i64) >> sa) as u64),    // DSRA
+                0x3C => self.set_reg(rd, rt_v << (sa + 32)),               // DSLL32
+                0x3E => self.set_reg(rd, rt_v >> (sa + 32)),               // DSRL32
+                0x3F => self.set_reg(rd, ((rt_v as i64) >> (sa + 32)) as u64), // DSRA32
+                _ => return Err(unimpl),
             },
-            0x02 => {
-                // J
-                self.next_pc = (addr.wrapping_add(4) & 0xF000_0000) | (target << 2);
-            }
+            // REGIMM
+            0x01 => match rt {
+                0x00 | 0x01 | 0x02 | 0x03 | 0x10 | 0x11 | 0x12 | 0x13 => {
+                    let likely = rt & 0x02 != 0;
+                    let link = rt & 0x10 != 0;
+                    let negative = (rs_v as i64) < 0;
+                    let cond = if rt & 0x01 == 0 { negative } else { !negative };
+                    if link {
+                        self.set_reg(31, sext32(addr.wrapping_add(8)));
+                    }
+                    self.branch(addr, cond, likely, simm);
+                }
+                _ => return Err(unimpl),
+            },
+            0x02 => self.next_pc = (addr.wrapping_add(4) & 0xF000_0000) | (target << 2), // J
             0x03 => {
                 // JAL
                 self.set_reg(31, sext32(addr.wrapping_add(8)));
                 self.next_pc = (addr.wrapping_add(4) & 0xF000_0000) | (target << 2);
             }
-            0x04 => {
-                // BEQ
-                if self.reg(rs) == self.reg(rt) {
-                    self.next_pc = addr.wrapping_add(4).wrapping_add((simm << 2) as u32);
-                }
-            }
-            0x05 => {
-                // BNE
-                if self.reg(rs) != self.reg(rt) {
-                    self.next_pc = addr.wrapping_add(4).wrapping_add((simm << 2) as u32);
-                }
-            }
-            0x18 => {
-                // DADDI (sem exceção de overflow por enquanto)
-                self.set_reg(rt, self.reg(rs).wrapping_add(simm as i64 as u64));
-            }
-            0x19 => {
-                // DADDIU
-                self.set_reg(rt, self.reg(rs).wrapping_add(simm as i64 as u64));
-            }
-            0x09 => {
-                // ADDIU
-                let v = (self.reg(rs) as u32).wrapping_add(simm as u32);
+            0x04 => self.branch(addr, rs_v == rt_v, false, simm), // BEQ
+            0x05 => self.branch(addr, rs_v != rt_v, false, simm), // BNE
+            0x06 => self.branch(addr, (rs_v as i64) <= 0, false, simm), // BLEZ
+            0x07 => self.branch(addr, (rs_v as i64) > 0, false, simm),  // BGTZ
+            0x14 => self.branch(addr, rs_v == rt_v, true, simm), // BEQL
+            0x15 => self.branch(addr, rs_v != rt_v, true, simm), // BNEL
+            0x16 => self.branch(addr, (rs_v as i64) <= 0, true, simm), // BLEZL
+            0x17 => self.branch(addr, (rs_v as i64) > 0, true, simm),  // BGTZL
+            0x08 => self.set_reg(rt, sext32(rs32.wrapping_add(simm as u32))), // ADDI
+            0x09 => self.set_reg(rt, sext32(rs32.wrapping_add(simm as u32))), // ADDIU
+            0x0A => self.set_reg(rt, ((rs_v as i64) < (simm as i64)) as u64), // SLTI
+            0x0B => self.set_reg(rt, (rs_v < (simm as i64 as u64)) as u64),   // SLTIU
+            0x0C => self.set_reg(rt, rs_v & uimm),                            // ANDI
+            0x0D => self.set_reg(rt, rs_v | uimm),                            // ORI
+            0x0E => self.set_reg(rt, rs_v ^ uimm),                            // XORI
+            0x0F => self.set_reg(rt, sext32(imm << 16)),                      // LUI
+            0x18 | 0x19 => self.set_reg(rt, rs_v.wrapping_add(simm as i64 as u64)), // DADDI, DADDIU
+            0x20 => self.set_reg(rt, self.bus.read8(ea) as i8 as i64 as u64), // LB
+            0x21 => self.set_reg(rt, self.bus.read16(ea) as i16 as i64 as u64), // LH
+            0x23 => self.set_reg(rt, sext32(self.bus.read32(ea))),            // LW
+            0x24 => self.set_reg(rt, self.bus.read8(ea) as u64),              // LBU
+            0x25 => self.set_reg(rt, self.bus.read16(ea) as u64),             // LHU
+            0x27 => self.set_reg(rt, self.bus.read32(ea) as u64),             // LWU
+            0x37 => self.set_reg(rt, self.bus.read64(ea)),                    // LD
+            0x28 => self.bus.write8(ea, rt_v as u8),                          // SB
+            0x29 => self.bus.write16(ea, rt_v as u16),                        // SH
+            0x2B => self.bus.write32(ea, rt32),                               // SW
+            0x3F => self.bus.write64(ea, rt_v),                               // SD
+            0x2F => {}                                                        // CACHE (ignorado)
+            0x33 => {}                                                        // PREF (ignorado)
+            // Acessos não alinhados (LWL, LWR, SWL, SWR, LDL, LDR, SDL, SDR)
+            0x22 => {
+                let n = ea & 3;
+                let w = self.bus.read32(ea & !3);
+                let sh = 8 * n;
+                let v = (w << sh) | (rt32 & ((1u32 << sh) - 1));
                 self.set_reg(rt, sext32(v));
             }
-            0x0D => {
-                // ORI (imediato sem sinal)
-                self.set_reg(rt, self.reg(rs) | imm as u64);
-            }
-            0x0F => {
-                // LUI
-                self.set_reg(rt, sext32(imm << 16));
-            }
-            0x23 => {
-                // LW
-                let a = (self.reg(rs) as u32).wrapping_add(simm as u32);
-                let v = self.bus.read32(a);
+            0x26 => {
+                let n = ea & 3;
+                let w = self.bus.read32(ea & !3);
+                let sh = 8 * (3 - n);
+                let v = (w >> sh) | (rt32 & !(0xFFFF_FFFFu32 >> sh));
                 self.set_reg(rt, sext32(v));
             }
-            0x2B => {
-                // SW
-                let a = (self.reg(rs) as u32).wrapping_add(simm as u32);
-                self.bus.write32(a, self.reg(rt) as u32);
+            0x2A => {
+                let n = ea & 3;
+                let base = ea & !3;
+                let w = self.bus.read32(base);
+                let sh = 8 * n;
+                let v = (rt32 >> sh) | (w & !(0xFFFF_FFFFu32 >> sh));
+                self.bus.write32(base, v);
             }
-            _ => return Err(CpuError::UnimplementedInstruction { pc: addr, instr }),
+            0x2E => {
+                let n = ea & 3;
+                let base = ea & !3;
+                let w = self.bus.read32(base);
+                let sh = 8 * (3 - n);
+                let v = (rt32 << sh) | (w & ((1u32 << sh) - 1));
+                self.bus.write32(base, v);
+            }
+            0x1A => {
+                let n = ea & 7;
+                let dw = self.bus.read64(ea & !7);
+                let sh = 8 * n;
+                let v = (dw << sh) | (rt_v & ((1u64 << sh) - 1));
+                self.set_reg(rt, v);
+            }
+            0x1B => {
+                let n = ea & 7;
+                let dw = self.bus.read64(ea & !7);
+                let sh = 8 * (7 - n);
+                let v = (dw >> sh) | (rt_v & !(u64::MAX >> sh));
+                self.set_reg(rt, v);
+            }
+            0x2C => {
+                let n = ea & 7;
+                let base = ea & !7;
+                let dw = self.bus.read64(base);
+                let sh = 8 * n;
+                let v = (rt_v >> sh) | (dw & !(u64::MAX >> sh));
+                self.bus.write64(base, v);
+            }
+            0x2D => {
+                let n = ea & 7;
+                let base = ea & !7;
+                let dw = self.bus.read64(base);
+                let sh = 8 * (7 - n);
+                let v = (rt_v << sh) | (dw & ((1u64 << sh) - 1));
+                self.bus.write64(base, v);
+            }
+            0x30 => self.set_reg(rt, sext32(self.bus.read32(ea))),            // LL (sem reserva)
+            0x34 => self.set_reg(rt, self.bus.read64(ea)),                    // LLD (sem reserva)
+            0x38 => {
+                // SC: sempre bem-sucedido nesta versão
+                self.bus.write32(ea, rt32);
+                self.set_reg(rt, 1);
+            }
+            0x3C => {
+                // SCD: sempre bem-sucedido nesta versão
+                self.bus.write64(ea, rt_v);
+                self.set_reg(rt, 1);
+            }
+            _ => return Err(unimpl),
         }
         Ok(())
     }
@@ -330,14 +548,60 @@ mod tests {
         assert_eq!(cpu.gpr[9], 6, "salto executa");
     }
 
+    fn r_type(rs: u32, rt: u32, funct: u32) -> u32 {
+        (rs << 21) | (rt << 16) | funct
+    }
+
+    #[test]
+    fn branch_likely_not_taken_nullifies_delay_slot() {
+        // BEQL não tomado: o delay slot não executa, a execução pula para o próximo.
+        let beql = (0x14 << 26) | (8 << 21) | (9 << 16) | 2;
+        let program = [addiu(8, 0, 1), addiu(9, 0, 2), beql, addiu(10, 0, 5), addiu(11, 0, 6)];
+        let mut cpu = cpu_with(&program);
+        cpu.run(4).unwrap();
+        assert_eq!(cpu.gpr[10], 0, "delay slot anulado");
+        assert_eq!(cpu.gpr[11], 6);
+    }
+
+    #[test]
+    fn mult_and_div_fill_hi_and_lo() {
+        let mflo = |rd: u32| (rd << 11) | 0x12;
+        let mfhi = |rd: u32| (rd << 11) | 0x10;
+        // -3 * 7 = -21 (HI = -1 em 64 bits)
+        let program = [
+            addiu(8, 0, -3),
+            addiu(9, 0, 7),
+            r_type(8, 9, 0x18),
+            mflo(10),
+            mfhi(11),
+        ];
+        let mut cpu = cpu_with(&program);
+        cpu.run(5).unwrap();
+        assert_eq!(cpu.gpr[10], (-21i64) as u64);
+        assert_eq!(cpu.gpr[11], u64::MAX);
+
+        // -7 / 2 = -3, resto -1
+        let program = [
+            addiu(8, 0, -7),
+            addiu(9, 0, 2),
+            r_type(8, 9, 0x1A),
+            mflo(10),
+            mfhi(11),
+        ];
+        let mut cpu = cpu_with(&program);
+        cpu.run(5).unwrap();
+        assert_eq!(cpu.gpr[10], (-3i64) as u64);
+        assert_eq!(cpu.gpr[11], (-1i64) as u64);
+    }
+
     #[test]
     fn unknown_opcode_returns_error() {
-        let mut cpu = cpu_with(&[0xFC00_0000]);
+        let mut cpu = cpu_with(&[0x4C00_0000]);
         assert_eq!(
             cpu.step(),
             Err(CpuError::UnimplementedInstruction {
                 pc: 0x8000_0000,
-                instr: 0xFC00_0000
+                instr: 0x4C00_0000
             })
         );
     }

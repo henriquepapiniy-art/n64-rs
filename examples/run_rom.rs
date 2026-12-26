@@ -7,9 +7,11 @@ fn main() {
     let raw = std::fs::read(&path).expect("não consegui ler o arquivo");
     let rom = Rom::load(&raw).expect("ROM inválida");
 
-    // Simplificação: copia os primeiros 8 MiB da ROM para a RDRAM em 0x0000_0000.
+    // Como o IPL3 faz no boot padrão: a ROM a partir do offset 0x1000 vai para
+    // o endereço virtual 0x8000_0400 (físico 0x400).
     let mut bus = Bus::new();
-    bus.rdram.copy_from_slice(&rom.data[..RDRAM_SIZE]);
+    let len = (RDRAM_SIZE - 0x400).min(rom.data.len() - 0x1000);
+    bus.rdram[0x400..0x400 + len].copy_from_slice(&rom.data[0x1000..0x1000 + len]);
 
     let entry = rom.header.entry_point;
     let mut cpu = Cpu::new(bus);
