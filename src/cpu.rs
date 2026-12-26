@@ -7,7 +7,13 @@
 /// Memória física simplificada: RDRAM de 8 MiB em 0x0000_0000.
 pub struct Bus {
     pub rdram: Vec<u8>,
+    /// Conteúdo da cartucho (ROM), usado pelo DMA do PI.
+    pub rom: Vec<u8>,
+    pi_dram: u32,
+    pi_cart: u32,
 }
+
+const PI_BASE: usize = 0x0460_0000;
 
 pub const RDRAM_SIZE: usize = 8 * 1024 * 1024;
 
@@ -15,6 +21,9 @@ impl Bus {
     pub fn new() -> Self {
         Bus {
             rdram: vec![0; RDRAM_SIZE],
+            rom: Vec::new(),
+            pi_dram: 0,
+            pi_cart: 0,
         }
     }
 
@@ -25,6 +34,13 @@ impl Bus {
 
     pub fn read32(&self, addr: u32) -> u32 {
         let p = Self::phys(addr);
+        if (PI_BASE..PI_BASE + 0x20).contains(&p) {
+            return match p - PI_BASE {
+                0x00 => self.pi_dram,
+                0x04 => self.pi_cart,
+                _ => 0,
+            };
+        }
         match self.rdram.get(p..p + 4) {
             Some(b) => u32::from_be_bytes(b.try_into().unwrap()),
             None => 0,
@@ -33,6 +49,15 @@ impl Bus {
 
     pub fn write32(&mut self, addr: u32, value: u32) {
         let p = Self::phys(addr);
+        if (PI_BASE..PI_BASE + 0x20).contains(&p) {
+            match p - PI_BASE {
+                0x00 => self.pi_dram = value & 0x00FF_FFFF,
+                0x04 => self.pi_cart = value,
+                0x08 => self.pi_dma_cart_to_ram(value),
+                _ => {} // WR_LEN (RAM -> cartucho), STATUS, etc.: ignorados
+            }
+            return;
+        }
         if let Some(b) = self.rdram.get_mut(p..p + 4) {
             b.copy_from_slice(&value.to_be_bytes());
         }
@@ -75,6 +100,19 @@ impl Bus {
         let p = Self::phys(addr);
         if let Some(b) = self.rdram.get_mut(p..p + 8) {
             b.copy_from_slice(&value.to_be_bytes());
+        }
+    }
+
+    /// DMA do PI: copia `len + 1` bytes da ROM para a RDRAM (RD_LEN).
+    fn pi_dma_cart_to_ram(&mut self, len_minus_1: u32) {
+        let len = len_minus_1 as usize + 1;
+        let src = self.pi_cart.wrapping_sub(0x1000_0000) as usize;
+        let dst = self.pi_dram as usize;
+        let n = len
+            .min(self.rdram.len().saturating_sub(dst))
+            .min(self.rom.len().saturating_sub(src));
+        if n > 0 {
+            self.rdram[dst..dst + n].copy_from_slice(&self.rom[src..src + n]);
         }
     }
 

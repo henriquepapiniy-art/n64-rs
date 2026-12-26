@@ -10,6 +10,7 @@ fn main() {
     // Como o IPL3 faz no boot padrão: a ROM a partir do offset 0x1000 vai para
     // o endereço virtual 0x8000_0400 (físico 0x400).
     let mut bus = Bus::new();
+    bus.rom = rom.data.clone();
     let len = (RDRAM_SIZE - 0x400).min(rom.data.len() - 0x1000);
     bus.rdram[0x400..0x400 + len].copy_from_slice(&rom.data[0x1000..0x1000 + len]);
 
