@@ -26,6 +26,7 @@ pub struct Hw {
     si_dram: u32,
     pif_ram: [u8; 64],
     pub vi_origin: u32,
+    pub gfx: crate::gfx::Gfx,
     pub vi_width: u32,
     /// Diagnóstico: tarefas do RSP por tipo (1 = gráfico, 2 = áudio).
     pub tasks: [u64; 8],
@@ -47,6 +48,7 @@ impl Hw {
             si_dram: 0,
             pif_ram: [0; 64],
             vi_origin: 0,
+            gfx: crate::gfx::Gfx::new(),
             vi_width: 0,
             tasks: [0; 8],
             raised: [0; 6],
@@ -122,7 +124,7 @@ impl Hw {
                     self.sp_mem[dst] = rdram.get(src).copied().unwrap_or(0);
                 }
             }
-            0x0404_0010 => self.write_sp_status(v),
+            0x0404_0010 => self.write_sp_status(v, rdram),
             0x0430_0000 => {
                 if v & 0x800 != 0 {
                     self.intr &= !INTR_DP;
@@ -175,7 +177,7 @@ impl Hw {
         }
     }
 
-    fn write_sp_status(&mut self, v: u32) {
+    fn write_sp_status(&mut self, v: u32, rdram: &mut [u8]) {
         let was_halted = self.sp_status & 1 != 0;
         if v & 0x1 != 0 {
             self.sp_status &= !1;
@@ -206,6 +208,8 @@ impl Hw {
             self.sp_status |= 1 | 2 | (1 << 9);
             self.schedule(INTR_SP, 1_000);
             if kind == 1 {
+                let list = self.read(0x0400_0FF0); // OSTask.data_ptr
+                self.gfx.run(rdram, list);
                 self.schedule(INTR_DP, 2_000);
             }
         }

@@ -1,0 +1,341 @@
+//! Primeira etapa do vídeo: interpreta a display list F3DEX2 por alto nível (HLE).
+//!
+//! Faz: matrizes, vértices, triângulos com cor lisa/interpolada, Z-buffer e
+//! retângulos preenchidos. Ainda não faz: texturas, retângulos texturizados,
+//! luzes reais, combinador de cores, transparência e recorte no plano próximo.
+
+type Mtx = [[f32; 4]; 4];
+
+const IDENTITY: Mtx = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+const G_ZBUFFER: u32 = 0x1;
+const G_CULL_FRONT: u32 = 0x200;
+const G_CULL_BACK: u32 = 0x400;
+const G_LIGHTING: u32 = 0x2_0000;
+
+#[derive(Clone, Copy, Default)]
+struct Vertex {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+    color: [f32; 3],
+}
+
+pub struct Gfx {
+    segments: [u32; 16],
+    modelview: Vec<Mtx>,
+    projection: Mtx,
+    viewport: [f32; 4], // escala x, escala y, centro x, centro y
+    vertices: [Vertex; 64],
+    geometry: u32,
+    cimg: usize,
+    cimg_width: usize,
+    cimg_size: u32,
+    zimg: usize,
+    scissor: [i32; 4],
+    fill: u32,
+    prim: [u8; 4],
+    cycle_type: u32,
+    depth: Vec<f32>,
+    /// Diagnóstico.
+    pub triangles: u64,
+    pub rects: u64,
+}
+
+fn be16(m: &[u8], a: usize) -> u16 {
+    m.get(a..a + 2).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn be32(m: &[u8], a: usize) -> u32 {
+    m.get(a..a + 4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn mul(a: &Mtx, b: &Mtx) -> Mtx {
+    let mut r = [[0.0; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            r[i][j] = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+        }
+    }
+    r
+}
+
+impl Default for Gfx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Gfx {
+    pub fn new() -> Self {
+        Gfx {
+            segments: [0; 16],
+            modelview: vec![IDENTITY],
+            projection: IDENTITY,
+            viewport: [160.0, 120.0, 160.0, 120.0],
+            vertices: [Vertex::default(); 64],
+            geometry: 0,
+            cimg: 0,
+            cimg_width: 320,
+            cimg_size: 2,
+            zimg: usize::MAX,
+            scissor: [0, 0, 320, 240],
+            fill: 0,
+            prim: [255; 4],
+            cycle_type: 0,
+            depth: vec![f32::MAX; 640 * 480],
+            triangles: 0,
+            rects: 0,
+        }
+    }
+
+    fn addr(&self, a: u32) -> usize {
+        (self.segments[((a >> 24) & 0xF) as usize].wrapping_add(a & 0x00FF_FFFF) & 0x007F_FFFF) as usize
+    }
+
+    /// Executa uma tarefa gráfica a partir do ponteiro da display list.
+    pub fn run(&mut self, ram: &mut [u8], start: u32) {
+        let mut pc = (start & 0x007F_FFFF) as usize;
+        let mut stack: Vec<usize> = Vec::new();
+        let mut half1 = 0u32;
+        self.modelview = vec![IDENTITY];
+        // Limite de segurança contra listas corrompidas.
+        for _ in 0..200_000 {
+            let w0 = be32(ram, pc);
+            let w1 = be32(ram, pc + 4);
+            pc += 8;
+            match w0 >> 24 {
+                0x01 => self.load_vertices(ram, w0, w1),
+                0x04 => pc = self.addr(half1),
+                0x05 => self.triangle(ram, w0),
+                0x06 | 0x07 => {
+                    self.triangle(ram, w0);
+                    self.triangle(ram, w1);
+                }
+                0xD8 => {
+                    for _ in 0..(w1 / 64) {
+                        if self.modelview.len() > 1 {
+                            self.modelview.pop();
+                        }
+                    }
+                }
+                0xD9 => self.geometry = (self.geometry & w0 & 0x00FF_FFFF) | w1,
+                0xDA => self.matrix(ram, w0, w1),
+                0xDB => {
+                    if (w0 >> 16) & 0xFF == 6 {
+                        self.segments[((w0 & 0xFFFF) / 4) as usize & 0xF] = w1 & 0x00FF_FFFF;
+                    }
+                }
+                0xDC => {
+                    if w0 & 0xFF == 8 {
+                        let a = self.addr(w1);
+                        let s = |o: usize| be16(ram, a + o) as i16 as f32 / 4.0;
+                        self.viewport = [s(0), s(2), s(8), s(10)];
+                    }
+                }
+                0xDE => {
+                    if (w0 >> 16) & 1 == 0 && stack.len() < 32 {
+                        stack.push(pc);
+                    }
+                    pc = self.addr(w1);
+                }
+                0xDF => match stack.pop() {
+                    Some(p) => pc = p,
+                    None => break,
+                },
+                0xE1 => half1 = w1,
+                0xE3 => {
+                    let len = (w0 & 0xFF) + 1;
+                    let shift = 32u32.wrapping_sub((w0 >> 8) & 0xFF).wrapping_sub(len);
+                    if shift == 20 {
+                        self.cycle_type = (w1 >> 20) & 3;
+                    }
+                }
+                0xEF => self.cycle_type = (w0 >> 20) & 3,
+                0xED => {
+                    self.scissor = [
+                        (((w0 >> 12) & 0xFFF) >> 2) as i32,
+                        ((w0 & 0xFFF) >> 2) as i32,
+                        (((w1 >> 12) & 0xFFF) >> 2) as i32,
+                        ((w1 & 0xFFF) >> 2) as i32,
+                    ];
+                }
+                0xF6 => self.fill_rect(ram, w0, w1),
+                0xF7 => self.fill = w1,
+                0xFA => self.prim = w1.to_be_bytes(),
+                0xFE => self.zimg = self.addr(w1),
+                0xFF => {
+                    self.cimg = self.addr(w1);
+                    self.cimg_width = (w0 & 0xFFF) as usize + 1;
+                    self.cimg_size = (w0 >> 19) & 3;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn matrix(&mut self, ram: &[u8], w0: u32, w1: u32) {
+        let a = self.addr(w1);
+        let mut m = IDENTITY;
+        for i in 0..4 {
+            for j in 0..4 {
+                let o = (i * 4 + j) * 2;
+                let v = ((be16(ram, a + o) as u32) << 16) | be16(ram, a + 32 + o) as u32;
+                m[i][j] = v as i32 as f32 / 65536.0;
+            }
+        }
+        let p = (w0 & 0xFF) ^ 1;
+        let load = p & 2 != 0;
+        if p & 4 != 0 {
+            self.projection = if load { m } else { mul(&m, &self.projection) };
+        } else {
+            let top = *self.modelview.last().unwrap();
+            let new = if load { m } else { mul(&m, &top) };
+            if p & 1 != 0 && self.modelview.len() < 32 {
+                self.modelview.push(new);
+            } else {
+                *self.modelview.last_mut().unwrap() = new;
+            }
+        }
+    }
+
+    fn load_vertices(&mut self, ram: &[u8], w0: u32, w1: u32) {
+        let n = ((w0 >> 12) & 0xFF) as usize;
+        let first = (((w0 >> 1) & 0x7F) as usize).saturating_sub(n);
+        let mvp = mul(self.modelview.last().unwrap(), &self.projection);
+        let base = self.addr(w1);
+        for i in 0..n {
+            let Some(slot) = self.vertices.get_mut(first + i) else { break };
+            let a = base + i * 16;
+            let p = [
+                be16(ram, a) as i16 as f32,
+                be16(ram, a + 2) as i16 as f32,
+                be16(ram, a + 4) as i16 as f32,
+                1.0,
+            ];
+            let t: [f32; 4] = std::array::from_fn(|j| (0..4).map(|k| p[k] * mvp[k][j]).sum());
+            let c: [u8; 4] = be32(ram, a + 12).to_be_bytes();
+            let color = if self.geometry & G_LIGHTING != 0 {
+                // Aproximação: os bytes são a normal; usa uma luz fixa sobre a cor primitiva.
+                let nrm = [c[0] as i8 as f32, c[1] as i8 as f32, c[2] as i8 as f32];
+                let d = ((nrm[0] * 0.3 + nrm[1] * 0.5 + nrm[2] * 0.8) / 127.0).abs().min(1.0);
+                let k = 0.3 + 0.7 * d;
+                std::array::from_fn(|j| self.prim[j] as f32 * k)
+            } else {
+                std::array::from_fn(|j| c[j] as f32)
+            };
+            *slot = Vertex { x: t[0], y: t[1], z: t[2], w: t[3], color };
+        }
+    }
+
+    fn put(&self, ram: &mut [u8], x: i32, y: i32, c: [f32; 3]) {
+        let v = ((c[0] as u16 >> 3) << 11) | ((c[1] as u16 >> 3) << 6) | ((c[2] as u16 >> 3) << 1) | 1;
+        let a = self.cimg + (y as usize * self.cimg_width + x as usize) * 2;
+        if let Some(b) = ram.get_mut(a..a + 2) {
+            b.copy_from_slice(&v.to_be_bytes());
+        }
+    }
+
+    fn triangle(&mut self, ram: &mut [u8], w: u32) {
+        if self.cimg_size != 2 {
+            return;
+        }
+        let v: [Vertex; 3] =
+            std::array::from_fn(|i| self.vertices[(((w >> (16 - 8 * i)) & 0xFF) / 2) as usize & 63]);
+        if v.iter().any(|v| v.w <= 0.01) {
+            return; // sem recorte no plano próximo ainda
+        }
+        let [sx, sy, cx, cy] = self.viewport;
+        let p: [[f32; 3]; 3] =
+            std::array::from_fn(|i| [cx + v[i].x / v[i].w * sx, cy - v[i].y / v[i].w * sy, v[i].z / v[i].w]);
+        let edge = |a: [f32; 3], b: [f32; 3], x: f32, y: f32| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+        let area = edge(p[0], p[1], p[2][0], p[2][1]);
+        // Na tela (y para baixo), a face da frente tem área negativa.
+        if area == 0.0
+            || (self.geometry & G_CULL_BACK != 0 && area > 0.0)
+            || (self.geometry & G_CULL_FRONT != 0 && area < 0.0)
+        {
+            return;
+        }
+        self.triangles += 1;
+        let width = self.cimg_width.min(640) as i32;
+        let x0 = p.iter().map(|p| p[0]).fold(f32::MAX, f32::min).max(self.scissor[0].max(0) as f32) as i32;
+        let x1 = p.iter().map(|p| p[0]).fold(f32::MIN, f32::max).min(self.scissor[2].min(width) as f32).ceil() as i32;
+        let y0 = p.iter().map(|p| p[1]).fold(f32::MAX, f32::min).max(self.scissor[1].max(0) as f32) as i32;
+        let y1 = p.iter().map(|p| p[1]).fold(f32::MIN, f32::max).min(self.scissor[3].min(480) as f32).ceil() as i32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let l0 = edge(p[1], p[2], fx, fy) / area;
+                let l1 = edge(p[2], p[0], fx, fy) / area;
+                let l2 = 1.0 - l0 - l1;
+                if l0 < 0.0 || l1 < 0.0 || l2 < 0.0 {
+                    continue;
+                }
+                if self.geometry & G_ZBUFFER != 0 {
+                    let z = l0 * p[0][2] + l1 * p[1][2] + l2 * p[2][2];
+                    let d = &mut self.depth[y as usize * 640 + x as usize];
+                    if z > *d {
+                        continue;
+                    }
+                    *d = z;
+                }
+                let c = std::array::from_fn(|j| l0 * v[0].color[j] + l1 * v[1].color[j] + l2 * v[2].color[j]);
+                self.put(ram, x, y, c);
+            }
+        }
+    }
+
+    fn fill_rect(&mut self, ram: &mut [u8], w0: u32, w1: u32) {
+        if self.cimg == self.zimg {
+            self.depth.fill(f32::MAX); // limpeza do Z-buffer
+            return;
+        }
+        // Só o modo "fill" (3) usa a cor de preenchimento; os outros dependem do combinador.
+        if self.cycle_type != 3 || self.cimg_size != 2 {
+            return;
+        }
+        self.rects += 1;
+        let lrx = ((((w0 >> 12) & 0xFFF) >> 2) as i32 + 1).min(self.cimg_width as i32).min(self.scissor[2]);
+        let lry = ((((w0 & 0xFFF) >> 2) as i32) + 1).min(self.scissor[3]).min(480);
+        let ulx = ((((w1 >> 12) & 0xFFF) >> 2) as i32).max(self.scissor[0]);
+        let uly = (((w1 & 0xFFF) >> 2) as i32).max(self.scissor[1]);
+        for y in uly..lry {
+            for x in ulx..lrx {
+                let a = self.cimg + (y as usize * self.cimg_width + x as usize) * 2;
+                let half = if x & 1 == 0 { (self.fill >> 16) as u16 } else { self.fill as u16 };
+                if let Some(b) = ram.get_mut(a..a + 2) {
+                    b.copy_from_slice(&half.to_be_bytes());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_rect_paints_color_image() {
+        let mut ram = vec![0u8; 0x20000];
+        let list: [(u32, u32); 6] = [
+            (0xFF10_0000 | 319, 0x1000),      // SETCIMG 16 bits, 320 de largura
+            (0xEF30_0000, 0),                 // modo fill
+            (0xF700_0000, 0xF801_F801),       // vermelho
+            (0xF600_0000 | (3 << 14) | (3 << 2), 0), // FILLRECT (0,0)-(3,3)
+            (0xDF00_0000, 0),
+            (0, 0),
+        ];
+        for (i, (a, b)) in list.iter().enumerate() {
+            ram[i * 8..i * 8 + 4].copy_from_slice(&a.to_be_bytes());
+            ram[i * 8 + 4..i * 8 + 8].copy_from_slice(&b.to_be_bytes());
+        }
+        let mut g = Gfx::new();
+        g.run(&mut ram, 0);
+        assert_eq!(be16(&ram, 0x1000), 0xF801);
+        assert_eq!(be16(&ram, 0x1000 + 3 * 2 + 3 * 640), 0xF801);
+        assert_eq!(be16(&ram, 0x1000 + 4 * 2), 0);
+    }
+}

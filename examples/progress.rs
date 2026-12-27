@@ -27,6 +27,22 @@ fn main() {
             break;
         }
         n += 1;
+        // Salva o framebuffer exibido de tempos em tempos.
+        if n % 100_000_000 == 0 {
+            let h = &cpu.bus.hw;
+            let (o, w) = (h.vi_origin as usize, h.vi_width as usize);
+            let o = o.saturating_sub(w * 2);
+            let mut ppm = format!("P6\n{w} 240\n255\n").into_bytes();
+            for i in 0..w * 240 {
+                let a = o + i * 2;
+                let v = cpu.bus.rdram.get(a..a + 2).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+                for sh in [11, 6, 1] {
+                    ppm.push((((v >> sh) & 31) << 3) as u8);
+                }
+            }
+            std::fs::write(format!("/tmp/frames/{:03}.ppm", n / 1_000_000), ppm).ok();
+            println!("{}M: triângulos={} retângulos={}", n / 1_000_000, h.gfx.triangles, h.gfx.rects);
+        }
     }
     let h = &cpu.bus.hw;
     println!("instruções: {n}  PC=0x{:08X}  erro={:X?}", cpu.pc, err);
