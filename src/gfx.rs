@@ -383,7 +383,7 @@ impl Gfx {
     }
 
     fn put(&mut self, ram: &mut [u8], x: i32, y: i32, c: [f32; 3]) {
-        if c[0] > 200.0 && c[1] < 60.0 && c[2] < 60.0 {
+        if c[0] > 100.0 && c[1] < 60.0 && c[2] < 60.0 {
             self.red_by_src[self.src] += 1;
             self.red_by_tile[self.cur_tile] += 1;
         }

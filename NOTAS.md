@@ -33,3 +33,6 @@ cargo run --release --example progress -- "CAMINHO/ROM.z64" 1500
 ## Atualização: CI4 corrigido
 - Tile 0 é CI4 (formato 2, tamanho 0). Passei a decodificar CI4/CI8 com a paleta do LOADTLUT (F0).
 - Resultado: a faixa densa de pontos vermelhos sumiu. Restam pontos espalhados (provável palette/índice ou outro tile).
+- Medição com limiar mais baixo (R>100, G<60, B<60): ainda 481 mil pixels vermelhos, todos do tile 0 (CI4).
+  Suspeitas: LOADTLUT carrega 512 bytes fixos (o número de cores deveria vir do comando, campo lrs/count);
+  paleta por pal (p*16) pode estar com deslocamento errado. Próximo passo: ler o count do LOADTLUT e checar o índice.
