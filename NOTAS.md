@@ -15,3 +15,9 @@ com texturas RGBA16 (triângulos com amostragem por pixel).
 
 ## Comando
 cargo run --release --example progress -- "CAMINHO/ROM.z64" 1500
+
+## Pontos vermelhos do fundo (investigação)
+- Não são causados por E4 (texrect): corrigi a origem de s/t (vem do F1 / G_RDPHALF_2) e a imagem não mudou.
+- Não são causados pelo LOADBLOCK (F3): corrigido o tamanho, imagem praticamente igual.
+- Hipóteses não testadas: fundo desenhado por triângulos com cor (fill) ou por fill rect com tile errado;
+  tile line/stride (SETTILE) ignorado; formato CI/IA não tratado.

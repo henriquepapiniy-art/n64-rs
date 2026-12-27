@@ -396,10 +396,13 @@ impl Gfx {
         let yh = (w0 & 0xFFF) as i32 >> 2;
         let xl = ((w1 >> 12) & 0xFFF) as i32 >> 2;
         let yl = (w1 & 0xFFF) as i32 >> 2;
-        let s0 = (w2 >> 16) as i16 as f32 / 32.0;
-        let t0 = (w2 & 0xFFFF) as i16 as f32 / 32.0;
-        let dsdx = (w3 >> 16) as i16 as f32 / 1024.0;
-        let dtdy = (w3 & 0xFFFF) as i16 as f32 / 1024.0;
+        // Sequência: E4 (dois words) + F1 (G_RDPHALF_2), cujo valor imediato em w3 = (s << 16) | t.
+        // w2 é o próprio comando F1 e não carrega dados. dsdx/dtdy não vêm no comando: usa 1 texel/pixel.
+        let _ = w2;
+        let s0 = (w3 >> 16) as i16 as f32 / 32.0;
+        let t0 = (w3 & 0xFFFF) as i16 as f32 / 32.0;
+        let dsdx = 1.0f32;
+        let dtdy = 1.0f32;
         let x0 = xh.max(self.scissor[0]);
         let y0 = yh.max(self.scissor[1]);
         let x1 = xl.min(self.scissor[2]).min(self.cimg_width as i32);
