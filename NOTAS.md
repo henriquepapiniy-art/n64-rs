@@ -1,18 +1,16 @@
 # Estado atual
 
-Majora's Mask: 600 milhões de instruções sem erro. O jogo envia tarefas ao RSP
-(185 de gráfico, 365 de áudio), configura o VI (largura 320) e recebe interrupções.
+Majora's Mask roda 1,5 bilhão de instruções sem erro. O gráfico já desenha a máscara
+com texturas RGBA16 (triângulos com amostragem por pixel).
 
-Já desenha o logo do N64 e a máscara girando (cor lisa, sem textura).
+## Gráfico (src/gfx.rs, HLE parcial)
+- Triângulos com cor, Z-buffer, textura RGBA16 (um tile), fill rect.
+- Textura ligada pelo G_TEXTURE (0xD7): bit 0x2 = ligado (visto no jogo).
+- Falta: retângulos de textura (0xE4 texrect, usados nos fundos com pontos vermelhos),
+  mais de um tile, texturas de 4/8/16 bits (CI), recorte, combinador de cores, transparência.
 
-## O que é falso ou incompleto
-- Gráfico: HLE parcial (src/gfx.rs); sem textura, combinador, transparência, recorte nem luz real.
-- Controle: o PIF só ecoa a memória; não há botões.
-- FPU: modo FR=0 implementado; faltam exceções e arredondamento configurável.
-- Tempos de DMA e interrupções são aproximados. Sem TLB.
-
-## Próximo passo
-Texturas e retângulos texturizados (logos e textos), depois o app Android.
+## Áudio e controle
+- Não processados. Tarefas de áudio são aceitas e concluídas sem som.
 
 ## Comando
-cargo run --release --example progress -- "CAMINHO/ROM.z64" 600
+cargo run --release --example progress -- "CAMINHO/ROM.z64" 1500

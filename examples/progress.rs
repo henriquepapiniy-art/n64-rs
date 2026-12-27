@@ -47,6 +47,11 @@ fn main() {
     let h = &cpu.bus.hw;
     println!("instruções: {n}  PC=0x{:08X}  erro={:X?}", cpu.pc, err);
     println!("interrupções [SP,SI,AI,VI,PI,DP]: {:?}  máscara=0x{:02X}", h.raised, h.mask);
+    println!("triângulos texturizados: {}  geometria={:08X}", h.gfx.textured, h.gfx.geom_last);
+    println!("tex_on={} tile(w,h,linha,w0)={:?}", h.gfx.tex_on, h.gfx.tile_dbg);
+    for (k, v) in &h.gfx.d7 { println!("D7 w0 low16={:04X} w1={:08X}", k, v); }
+    let top: Vec<String> = (0..256).filter(|&i| h.gfx.cmds[i] > 0).map(|i| format!("{:02X}:{}", i, h.gfx.cmds[i])).collect();
+    println!("comandos: {}", top.join(" "));
     println!("tarefas RSP (índice = tipo): {:?}", h.tasks);
     println!("VI origin=0x{:06X} largura={}", h.vi_origin, h.vi_width);
 }

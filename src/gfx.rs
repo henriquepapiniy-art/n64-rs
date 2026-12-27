@@ -20,6 +20,9 @@ struct Vertex {
     z: f32,
     w: f32,
     color: [f32; 3],
+    /// Coordenadas de textura em texels.
+    tu: f32,
+    tv: f32,
 }
 
 pub struct Gfx {
@@ -41,6 +44,18 @@ pub struct Gfx {
     /// Diagnóstico.
     pub triangles: u64,
     pub rects: u64,
+    pub textured: u64,
+    pub cmds: [u64; 256],
+    pub tex_on: bool,
+    pub d7: std::collections::BTreeMap<u32, u32>,
+    pub tile_dbg: (usize, usize, usize, u32),
+    pub geom_last: u32,
+    tex_addr: usize,
+    tex_bits: u32,
+    tmem: Vec<u8>,
+    tile_w: usize,
+    tile_h: usize,
+    tile_line: usize,
 }
 
 fn be16(m: &[u8], a: usize) -> u16 {
@@ -87,6 +102,18 @@ impl Gfx {
             depth: vec![f32::MAX; 640 * 480],
             triangles: 0,
             rects: 0,
+            textured: 0,
+            cmds: [0; 256],
+            tex_on: false,
+            d7: Default::default(),
+            tile_dbg: (0, 0, 0, 0),
+            geom_last: 0,
+            tex_addr: 0,
+            tex_bits: 0,
+            tmem: vec![0; 4096],
+            tile_w: 0,
+            tile_h: 0,
+            tile_line: 0,
         }
     }
 
@@ -105,6 +132,7 @@ impl Gfx {
             let w0 = be32(ram, pc);
             let w1 = be32(ram, pc + 4);
             pc += 8;
+            self.cmds[(w0 >> 24) as usize] += 1;
             match w0 >> 24 {
                 0x01 => self.load_vertices(ram, w0, w1),
                 0x04 => pc = self.addr(half1),
@@ -120,7 +148,14 @@ impl Gfx {
                         }
                     }
                 }
-                0xD9 => self.geometry = (self.geometry & w0 & 0x00FF_FFFF) | w1,
+                0xD7 => {
+                    self.tex_on = w0 & 2 != 0; // G_TEXTURE_ON = 0x2 (visto no jogo: 0002 liga, 0000 desliga)
+                    self.d7.insert(w0 & 0xFFFF, w1);
+                }
+                0xD9 => {
+                    self.geometry = (self.geometry & w0 & 0x00FF_FFFF) | w1;
+                    self.geom_last = self.geometry;
+                }
                 0xDA => self.matrix(ram, w0, w1),
                 0xDB => {
                     if (w0 >> 16) & 0xFF == 6 {
@@ -160,6 +195,35 @@ impl Gfx {
                         (((w1 >> 12) & 0xFFF) >> 2) as i32,
                         ((w1 & 0xFFF) >> 2) as i32,
                     ];
+                }
+                0xFD => {
+                    self.tex_addr = self.addr(w1);
+                    self.tex_bits = (w0 >> 19) & 3;
+                }
+                0xF5 => {
+                    // SETTILE: largura de linha em palavras de 8 bytes (bits 9..17)
+                    self.tile_line = ((w0 >> 9) & 0x1FF) as usize;
+                }
+                0xF2 => {
+                    // SETTILESIZE: coordenadas em 10.2 (texels = valor >> 2)
+                    let uls = ((w0 >> 12) & 0xFFF) >> 2;
+                    let ult = (w0 & 0xFFF) >> 2;
+                    let lrs = ((w1 >> 12) & 0xFFF) >> 2;
+                    let lrt = (w1 & 0xFFF) >> 2;
+                    self.tile_w = (lrs.saturating_sub(uls) + 1) as usize;
+                    self.tile_h = (lrt.saturating_sub(ult) + 1) as usize;
+                    self.tile_dbg = (self.tile_w, self.tile_h, self.tile_line, w0);
+                }
+                0xF3 | 0xF4 => {
+                    // LOADBLOCK / LOADTILE (RGBA16 apenas): copia tile_w*tile_h texels para TMEM
+                    if self.tex_bits == 2 {
+                        let n = (self.tile_w * self.tile_h * 2).min(4096);
+                        let src = self.tex_addr;
+                        if let Some(b) = ram.get(src..src + n) {
+                            let b = b.to_vec();
+                            self.tmem[..n].copy_from_slice(&b);
+                        }
+                    }
                 }
                 0xF6 => self.fill_rect(ram, w0, w1),
                 0xF7 => self.fill = w1,
@@ -225,7 +289,9 @@ impl Gfx {
             } else {
                 std::array::from_fn(|j| c[j] as f32)
             };
-            *slot = Vertex { x: t[0], y: t[1], z: t[2], w: t[3], color };
+            let tu = be16(ram, a + 8) as i16 as f32 / 32.0;
+            let tv = be16(ram, a + 10) as i16 as f32 / 32.0;
+            *slot = Vertex { x: t[0], y: t[1], z: t[2], w: t[3], color, tu, tv };
         }
     }
 
@@ -259,6 +325,10 @@ impl Gfx {
             return;
         }
         self.triangles += 1;
+        let textured = self.tex_on && self.tile_w > 0 && self.tile_h > 0;
+        if textured {
+            self.textured += 1;
+        }
         let width = self.cimg_width.min(640) as i32;
         let x0 = p.iter().map(|p| p[0]).fold(f32::MAX, f32::min).max(self.scissor[0].max(0) as f32) as i32;
         let x1 = p.iter().map(|p| p[0]).fold(f32::MIN, f32::max).min(self.scissor[2].min(width) as f32).ceil() as i32;
@@ -281,7 +351,20 @@ impl Gfx {
                     }
                     *d = z;
                 }
-                let c = std::array::from_fn(|j| l0 * v[0].color[j] + l1 * v[1].color[j] + l2 * v[2].color[j]);
+                let mut c: [f32; 3] = std::array::from_fn(|j| l0 * v[0].color[j] + l1 * v[1].color[j] + l2 * v[2].color[j]);
+                if textured {
+                    let tu = l0 * v[0].tu + l1 * v[1].tu + l2 * v[2].tu;
+                    let tv = l0 * v[0].tv + l1 * v[1].tv + l2 * v[2].tv;
+                    let u = (tu.floor() as i64).rem_euclid(self.tile_w as i64) as usize;
+                    let vv = (tv.floor() as i64).rem_euclid(self.tile_h as i64) as usize;
+                    let o = (vv * self.tile_w + u) * 2;
+                    let t = be16(&self.tmem, o);
+                    if t & 1 == 0 {
+                        continue; // alfa zero: pixel transparente
+                    }
+                    let tex = [((t >> 11) & 31) as f32 * 8.0, ((t >> 6) & 31) as f32 * 8.0, ((t >> 1) & 31) as f32 * 8.0];
+                    c = std::array::from_fn(|j| tex[j] * c[j] / 255.0);
+                }
                 self.put(ram, x, y, c);
             }
         }
