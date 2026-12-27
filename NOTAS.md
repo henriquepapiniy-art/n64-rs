@@ -29,3 +29,7 @@ cargo run --release --example progress -- "CAMINHO/ROM.z64" 1500
 - Próximas hipóteses: (a) SETTILESIZE lido errado (campo uls/ult/lrs/lrt em 10.2 ou índice de tile);
   (b) coordenadas s,t dos vértices (divisão por 32 ou por w no triângulo, ou perspectiva não corrigida);
   (c) dados do TMEM carregados do endereço errado (SETIMG/LOADBLOCK).
+
+## Atualização: CI4 corrigido
+- Tile 0 é CI4 (formato 2, tamanho 0). Passei a decodificar CI4/CI8 com a paleta do LOADTLUT (F0).
+- Resultado: a faixa densa de pontos vermelhos sumiu. Restam pontos espalhados (provável palette/índice ou outro tile).

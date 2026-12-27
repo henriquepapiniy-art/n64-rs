@@ -12,6 +12,10 @@ struct Tile {
     tmem: usize,
     w: usize,
     h: usize,
+    /// Formato (0 RGBA, 2 CI, 3 IA, 4 I) e tamanho do texel (0=4b, 1=8b, 2=16b, 3=32b).
+    fmt: u32,
+    size: u32,
+    pal: usize,
 }
 
 const IDENTITY: Mtx = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -58,6 +62,8 @@ pub struct Gfx {
     pub d7: std::collections::BTreeMap<u32, u32>,
     pub log_rdp: Vec<(u32, u32)>,
     pub red_by_src: [u64; 4],
+    pub red_by_tile: [u64; 8],
+    cur_tile: usize,
     src: usize,
     pub tile_dbg: (usize, usize, usize, u32),
     pub geom_last: u32,
@@ -66,6 +72,7 @@ pub struct Gfx {
     tmem: Vec<u8>,
     tiles: [Tile; 8],
     tex_tile: usize,
+    tlut: usize,
 }
 
 fn be16(m: &[u8], a: usize) -> u16 {
@@ -118,6 +125,8 @@ impl Gfx {
             d7: Default::default(),
             log_rdp: Vec::new(),
             red_by_src: [0; 4],
+            red_by_tile: [0; 8],
+            cur_tile: 0,
             src: 0,
             tile_dbg: (0, 0, 0, 0),
             geom_last: 0,
@@ -126,7 +135,37 @@ impl Gfx {
             tmem: vec![0; 4096],
             tiles: [Tile::default(); 8],
             tex_tile: 0,
+            tlut: 0x800,
         }
+    }
+
+    /// Lê um texel do tile: RGBA16 direto, ou CI4/CI8 pela paleta da TMEM.
+    fn texel(&self, tl: Tile, u: usize, v: usize) -> u16 {
+        let tm = |o: usize| self.tmem[o & 0xFFF];
+        match (tl.fmt, tl.size) {
+            (2, 0) => {
+                // CI4: dois texels por byte, linha de w/2 bytes
+                let byte = tm(tl.tmem + v * (tl.w / 2) + u / 2);
+                let nib = if u & 1 == 0 { byte >> 4 } else { byte & 0xF } as usize;
+                let idx = tl.pal * 16 + nib;
+                let o = self.tlut + idx * 2;
+                u16::from_be_bytes([tm(o), tm(o + 1)])
+            }
+            (2, 1) => {
+                // CI8: um byte por texel
+                let idx = tm(tl.tmem + v * tl.w + u) as usize;
+                let o = self.tlut + idx * 2;
+                u16::from_be_bytes([tm(o), tm(o + 1)])
+            }
+            _ => {
+                let o = tl.tmem + (v * tl.w + u) * 2;
+                u16::from_be_bytes([tm(o), tm(o + 1)])
+            }
+        }
+    }
+
+    pub fn tile_info(&self, t: usize) -> (usize, usize, usize) {
+        (self.tiles[t].w, self.tiles[t].h, self.tiles[t].tmem + ((self.tiles[t].fmt as usize) << 20) + ((self.tiles[t].size as usize) << 24))
     }
 
     fn addr(&self, a: u32) -> usize {
@@ -227,6 +266,21 @@ impl Gfx {
                     // SETTILE: endereço na TMEM em unidades de 8 bytes (bits 0..8); tile em w1 bits 24..26
                     let t = ((w1 >> 24) & 7) as usize;
                     self.tiles[t].tmem = ((w0 & 0x1FF) * 8) as usize;
+                    self.tiles[t].fmt = (w0 >> 21) & 7;
+                    self.tiles[t].size = (w0 >> 19) & 3;
+                    self.tiles[t].pal = ((w1 >> 20) & 0xF) as usize;
+                }
+                0xF0 => {
+                    // LOADTLUT: copia a paleta (até 256 cores RGBA16) para a TMEM do tile
+                    let t = ((w1 >> 24) & 7) as usize;
+                    let dst = self.tiles[t].tmem;
+                    self.tlut = dst;
+                    let n = (512usize).min(4096 - dst);
+                    let src = self.tex_addr;
+                    if let Some(b) = ram.get(src..src + n) {
+                        let b = b.to_vec();
+                        self.tmem[dst..dst + n].copy_from_slice(&b);
+                    }
                 }
                 0xF2 => {
                     // SETTILESIZE: coordenadas em 10.2 (texels = valor >> 2)
@@ -331,6 +385,7 @@ impl Gfx {
     fn put(&mut self, ram: &mut [u8], x: i32, y: i32, c: [f32; 3]) {
         if c[0] > 200.0 && c[1] < 60.0 && c[2] < 60.0 {
             self.red_by_src[self.src] += 1;
+            self.red_by_tile[self.cur_tile] += 1;
         }
         let v = ((c[0] as u16 >> 3) << 11) | ((c[1] as u16 >> 3) << 6) | ((c[2] as u16 >> 3) << 1) | 1;
         let a = self.cimg + (y as usize * self.cimg_width + x as usize) * 2;
@@ -394,8 +449,7 @@ impl Gfx {
                     let tv = l0 * v[0].tv + l1 * v[1].tv + l2 * v[2].tv;
                     let u = (tu.floor() as i64).rem_euclid(tl.w as i64) as usize;
                     let vv = (tv.floor() as i64).rem_euclid(tl.h as i64) as usize;
-                    let o = (tl.tmem + (vv * tl.w + u) * 2) & 0xFFF;
-                    let t = be16(&self.tmem, o);
+                    let t = self.texel(tl, u, vv);
                     if t & 1 == 0 {
                         continue; // alfa zero: pixel transparente
                     }
@@ -403,6 +457,7 @@ impl Gfx {
                     c = std::array::from_fn(|j| tex[j] * c[j] / 255.0);
                 }
                 self.src = if textured { 1 } else { 0 };
+                self.cur_tile = self.tex_tile;
                 self.put(ram, x, y, c);
                 self.src = 0;
             }
@@ -437,7 +492,7 @@ impl Gfx {
                 let v = t0 + (y - yh) as f32 * dtdy;
                 let ui = (u.floor() as i64).rem_euclid(tl.w as i64) as usize;
                 let vi = (v.floor() as i64).rem_euclid(tl.h as i64) as usize;
-                let t = be16(&self.tmem, (tl.tmem + (vi * tl.w + ui) * 2) & 0xFFF);
+                let t = self.texel(tl, ui, vi);
                 if t & 1 == 0 {
                     continue;
                 }
