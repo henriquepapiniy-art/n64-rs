@@ -21,3 +21,11 @@ cargo run --release --example progress -- "CAMINHO/ROM.z64" 1500
 - Não são causados pelo LOADBLOCK (F3): corrigido o tamanho, imagem praticamente igual.
 - Hipóteses não testadas: fundo desenhado por triângulos com cor (fill) ou por fill rect com tile errado;
   tile line/stride (SETTILE) ignorado; formato CI/IA não tratado.
+
+## Pontos vermelhos: diagnóstico atualizado
+- Origem medida: 78253 pixels vermelhos vêm de TRIÂNGULOS TEXTURIZADOS (nenhum de cor lisa, nenhum de texrect).
+- Implementado: 8 tiles com endereço TMEM próprio (SETTILE/SETTILESIZE/LOADBLOCK por índice de tile, D7 escolhe o tile).
+  Resultado idêntico: o tile usado por esses triângulos não muda com isso.
+- Próximas hipóteses: (a) SETTILESIZE lido errado (campo uls/ult/lrs/lrt em 10.2 ou índice de tile);
+  (b) coordenadas s,t dos vértices (divisão por 32 ou por w no triângulo, ou perspectiva não corrigida);
+  (c) dados do TMEM carregados do endereço errado (SETIMG/LOADBLOCK).

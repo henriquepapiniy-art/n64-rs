@@ -47,6 +47,7 @@ fn main() {
     let h = &cpu.bus.hw;
     println!("instruções: {n}  PC=0x{:08X}  erro={:X?}", cpu.pc, err);
     println!("interrupções [SP,SI,AI,VI,PI,DP]: {:?}  máscara=0x{:02X}", h.raised, h.mask);
+    println!("pixels vermelhos por origem [cor, textura, texrect, -]: {:?}", h.gfx.red_by_src);
     println!("triângulos texturizados: {}  geometria={:08X}", h.gfx.textured, h.gfx.geom_last);
     println!("tex_on={} tile(w,h,linha,w0)={:?}", h.gfx.tex_on, h.gfx.tile_dbg);
     for (k, v) in &h.gfx.d7 { println!("D7 w0 low16={:04X} w1={:08X}", k, v); }

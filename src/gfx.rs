@@ -6,6 +6,14 @@
 
 type Mtx = [[f32; 4]; 4];
 
+/// Descritor de tile do RDP: endereço na TMEM e tamanho em texels.
+#[derive(Clone, Copy, Default)]
+struct Tile {
+    tmem: usize,
+    w: usize,
+    h: usize,
+}
+
 const IDENTITY: Mtx = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
 const G_ZBUFFER: u32 = 0x1;
@@ -49,14 +57,15 @@ pub struct Gfx {
     pub tex_on: bool,
     pub d7: std::collections::BTreeMap<u32, u32>,
     pub log_rdp: Vec<(u32, u32)>,
+    pub red_by_src: [u64; 4],
+    src: usize,
     pub tile_dbg: (usize, usize, usize, u32),
     pub geom_last: u32,
     tex_addr: usize,
     tex_bits: u32,
     tmem: Vec<u8>,
-    tile_w: usize,
-    tile_h: usize,
-    tile_line: usize,
+    tiles: [Tile; 8],
+    tex_tile: usize,
 }
 
 fn be16(m: &[u8], a: usize) -> u16 {
@@ -108,14 +117,15 @@ impl Gfx {
             tex_on: false,
             d7: Default::default(),
             log_rdp: Vec::new(),
+            red_by_src: [0; 4],
+            src: 0,
             tile_dbg: (0, 0, 0, 0),
             geom_last: 0,
             tex_addr: 0,
             tex_bits: 0,
             tmem: vec![0; 4096],
-            tile_w: 0,
-            tile_h: 0,
-            tile_line: 0,
+            tiles: [Tile::default(); 8],
+            tex_tile: 0,
         }
     }
 
@@ -161,6 +171,7 @@ impl Gfx {
                     }
                 }
                 0xD7 => {
+                    self.tex_tile = ((w0 >> 8) & 7) as usize;
                     self.tex_on = w0 & 2 != 0; // G_TEXTURE_ON = 0x2 (visto no jogo: 0002 liga, 0000 desliga)
                     self.d7.insert(w0 & 0xFFFF, w1);
                 }
@@ -213,8 +224,9 @@ impl Gfx {
                     self.tex_bits = (w0 >> 19) & 3;
                 }
                 0xF5 => {
-                    // SETTILE: largura de linha em palavras de 8 bytes (bits 9..17)
-                    self.tile_line = ((w0 >> 9) & 0x1FF) as usize;
+                    // SETTILE: endereço na TMEM em unidades de 8 bytes (bits 0..8); tile em w1 bits 24..26
+                    let t = ((w1 >> 24) & 7) as usize;
+                    self.tiles[t].tmem = ((w0 & 0x1FF) * 8) as usize;
                 }
                 0xF2 => {
                     // SETTILESIZE: coordenadas em 10.2 (texels = valor >> 2)
@@ -222,23 +234,27 @@ impl Gfx {
                     let ult = (w0 & 0xFFF) >> 2;
                     let lrs = ((w1 >> 12) & 0xFFF) >> 2;
                     let lrt = (w1 & 0xFFF) >> 2;
-                    self.tile_w = (lrs.saturating_sub(uls) + 1) as usize;
-                    self.tile_h = (lrt.saturating_sub(ult) + 1) as usize;
-                    self.tile_dbg = (self.tile_w, self.tile_h, self.tile_line, w0);
+                    let t = ((w1 >> 24) & 7) as usize;
+                    self.tiles[t].w = (lrs.saturating_sub(uls) + 1) as usize;
+                    self.tiles[t].h = (lrt.saturating_sub(ult) + 1) as usize;
+                    self.tile_dbg = (self.tiles[t].w, self.tiles[t].h, self.tiles[t].tmem, w0);
                 }
                 0xF3 | 0xF4 => {
                     // RGBA16 apenas. LOADBLOCK (F3): lrs = número de texels - 1 (campo do comando).
                     // LOADTILE (F4): tamanho vem do tile (SETTILESIZE).
                     if self.tex_bits == 2 {
+                        let t = ((w1 >> 24) & 7) as usize;
+                        let dst = self.tiles[t].tmem;
                         let n = if w0 >> 24 == 0xF3 {
                             ((((w1 >> 12) & 0xFFF) as usize + 1) * 2).min(4096)
                         } else {
-                            (self.tile_w * self.tile_h * 2).min(4096)
-                        };
+                            (self.tiles[t].w * self.tiles[t].h * 2).min(4096)
+                        }
+                        .min(4096 - dst);
                         let src = self.tex_addr;
                         if let Some(b) = ram.get(src..src + n) {
                             let b = b.to_vec();
-                            self.tmem[..n].copy_from_slice(&b);
+                            self.tmem[dst..dst + n].copy_from_slice(&b);
                         }
                     }
                 }
@@ -312,7 +328,10 @@ impl Gfx {
         }
     }
 
-    fn put(&self, ram: &mut [u8], x: i32, y: i32, c: [f32; 3]) {
+    fn put(&mut self, ram: &mut [u8], x: i32, y: i32, c: [f32; 3]) {
+        if c[0] > 200.0 && c[1] < 60.0 && c[2] < 60.0 {
+            self.red_by_src[self.src] += 1;
+        }
         let v = ((c[0] as u16 >> 3) << 11) | ((c[1] as u16 >> 3) << 6) | ((c[2] as u16 >> 3) << 1) | 1;
         let a = self.cimg + (y as usize * self.cimg_width + x as usize) * 2;
         if let Some(b) = ram.get_mut(a..a + 2) {
@@ -342,7 +361,8 @@ impl Gfx {
             return;
         }
         self.triangles += 1;
-        let textured = self.tex_on && self.tile_w > 0 && self.tile_h > 0;
+        let tl = self.tiles[self.tex_tile];
+        let textured = self.tex_on && tl.w > 0 && tl.h > 0;
         if textured {
             self.textured += 1;
         }
@@ -372,9 +392,9 @@ impl Gfx {
                 if textured {
                     let tu = l0 * v[0].tu + l1 * v[1].tu + l2 * v[2].tu;
                     let tv = l0 * v[0].tv + l1 * v[1].tv + l2 * v[2].tv;
-                    let u = (tu.floor() as i64).rem_euclid(self.tile_w as i64) as usize;
-                    let vv = (tv.floor() as i64).rem_euclid(self.tile_h as i64) as usize;
-                    let o = (vv * self.tile_w + u) * 2;
+                    let u = (tu.floor() as i64).rem_euclid(tl.w as i64) as usize;
+                    let vv = (tv.floor() as i64).rem_euclid(tl.h as i64) as usize;
+                    let o = (tl.tmem + (vv * tl.w + u) * 2) & 0xFFF;
                     let t = be16(&self.tmem, o);
                     if t & 1 == 0 {
                         continue; // alfa zero: pixel transparente
@@ -382,14 +402,17 @@ impl Gfx {
                     let tex = [((t >> 11) & 31) as f32 * 8.0, ((t >> 6) & 31) as f32 * 8.0, ((t >> 1) & 31) as f32 * 8.0];
                     c = std::array::from_fn(|j| tex[j] * c[j] / 255.0);
                 }
+                self.src = if textured { 1 } else { 0 };
                 self.put(ram, x, y, c);
+                self.src = 0;
             }
         }
     }
 
     /// Retângulo texturizado (RGBA16, um tile): (xh,yh) a (xl,yl) em 10.2; s,t em 5.10.
     fn texrect(&mut self, ram: &mut [u8], w0: u32, w1: u32, w2: u32, w3: u32) {
-        if self.tile_w == 0 || self.tile_h == 0 || self.cimg_size != 2 {
+        let tl = self.tiles[((w1 >> 24) & 7) as usize];
+        if tl.w == 0 || tl.h == 0 || self.cimg_size != 2 {
             return;
         }
         let xh = ((w0 >> 12) & 0xFFF) as i32 >> 2;
@@ -412,14 +435,16 @@ impl Gfx {
             for x in x0..x1 {
                 let u = s0 + (x - xh) as f32 * dsdx;
                 let v = t0 + (y - yh) as f32 * dtdy;
-                let ui = (u.floor() as i64).rem_euclid(self.tile_w as i64) as usize;
-                let vi = (v.floor() as i64).rem_euclid(self.tile_h as i64) as usize;
-                let t = be16(&self.tmem, (vi * self.tile_w + ui) * 2);
+                let ui = (u.floor() as i64).rem_euclid(tl.w as i64) as usize;
+                let vi = (v.floor() as i64).rem_euclid(tl.h as i64) as usize;
+                let t = be16(&self.tmem, (tl.tmem + (vi * tl.w + ui) * 2) & 0xFFF);
                 if t & 1 == 0 {
                     continue;
                 }
                 let c = [((t >> 11) & 31) as f32 * 8.0, ((t >> 6) & 31) as f32 * 8.0, ((t >> 1) & 31) as f32 * 8.0];
+                self.src = 2;
                 self.put(ram, x, y, c);
+                self.src = 0;
             }
         }
     }
