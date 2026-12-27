@@ -48,6 +48,7 @@ pub struct Gfx {
     pub cmds: [u64; 256],
     pub tex_on: bool,
     pub d7: std::collections::BTreeMap<u32, u32>,
+    pub log_rdp: Vec<(u32, u32)>,
     pub tile_dbg: (usize, usize, usize, u32),
     pub geom_last: u32,
     tex_addr: usize,
@@ -106,6 +107,7 @@ impl Gfx {
             cmds: [0; 256],
             tex_on: false,
             d7: Default::default(),
+            log_rdp: Vec::new(),
             tile_dbg: (0, 0, 0, 0),
             geom_last: 0,
             tex_addr: 0,
@@ -133,6 +135,9 @@ impl Gfx {
             let w1 = be32(ram, pc + 4);
             pc += 8;
             self.cmds[(w0 >> 24) as usize] += 1;
+            if (0xE0..=0xFF).contains(&(w0 >> 24)) && self.log_rdp.len() < 400 {
+                self.log_rdp.push((w0, w1));
+            }
             match w0 >> 24 {
                 0xE4 => {
                     // TEXTURE_RECTANGLE: 128 bits (quatro palavras de 32)
@@ -222,9 +227,14 @@ impl Gfx {
                     self.tile_dbg = (self.tile_w, self.tile_h, self.tile_line, w0);
                 }
                 0xF3 | 0xF4 => {
-                    // LOADBLOCK / LOADTILE (RGBA16 apenas): copia tile_w*tile_h texels para TMEM
+                    // RGBA16 apenas. LOADBLOCK (F3): lrs = número de texels - 1 (campo do comando).
+                    // LOADTILE (F4): tamanho vem do tile (SETTILESIZE).
                     if self.tex_bits == 2 {
-                        let n = (self.tile_w * self.tile_h * 2).min(4096);
+                        let n = if w0 >> 24 == 0xF3 {
+                            ((((w1 >> 12) & 0xFFF) as usize + 1) * 2).min(4096)
+                        } else {
+                            (self.tile_w * self.tile_h * 2).min(4096)
+                        };
                         let src = self.tex_addr;
                         if let Some(b) = ram.get(src..src + n) {
                             let b = b.to_vec();

@@ -50,6 +50,7 @@ fn main() {
     println!("triângulos texturizados: {}  geometria={:08X}", h.gfx.textured, h.gfx.geom_last);
     println!("tex_on={} tile(w,h,linha,w0)={:?}", h.gfx.tex_on, h.gfx.tile_dbg);
     for (k, v) in &h.gfx.d7 { println!("D7 w0 low16={:04X} w1={:08X}", k, v); }
+    for (a,b) in h.gfx.log_rdp.iter().rev().take(60).rev() { println!("RDP {:08X} {:08X}", a, b); }
     let top: Vec<String> = (0..256).filter(|&i| h.gfx.cmds[i] > 0).map(|i| format!("{:02X}:{}", i, h.gfx.cmds[i])).collect();
     println!("comandos: {}", top.join(" "));
     println!("tarefas RSP (índice = tipo): {:?}", h.tasks);
