@@ -134,6 +134,13 @@ impl Gfx {
             pc += 8;
             self.cmds[(w0 >> 24) as usize] += 1;
             match w0 >> 24 {
+                0xE4 => {
+                    // TEXTURE_RECTANGLE: 128 bits (quatro palavras de 32)
+                    let w2 = be32(ram, pc);
+                    let w3 = be32(ram, pc + 4);
+                    pc += 8;
+                    self.texrect(ram, w0, w1, w2, w3);
+                }
                 0x01 => self.load_vertices(ram, w0, w1),
                 0x04 => pc = self.addr(half1),
                 0x05 => self.triangle(ram, w0),
@@ -365,6 +372,40 @@ impl Gfx {
                     let tex = [((t >> 11) & 31) as f32 * 8.0, ((t >> 6) & 31) as f32 * 8.0, ((t >> 1) & 31) as f32 * 8.0];
                     c = std::array::from_fn(|j| tex[j] * c[j] / 255.0);
                 }
+                self.put(ram, x, y, c);
+            }
+        }
+    }
+
+    /// Retângulo texturizado (RGBA16, um tile): (xh,yh) a (xl,yl) em 10.2; s,t em 5.10.
+    fn texrect(&mut self, ram: &mut [u8], w0: u32, w1: u32, w2: u32, w3: u32) {
+        if self.tile_w == 0 || self.tile_h == 0 || self.cimg_size != 2 {
+            return;
+        }
+        let xh = ((w0 >> 12) & 0xFFF) as i32 >> 2;
+        let yh = (w0 & 0xFFF) as i32 >> 2;
+        let xl = ((w1 >> 12) & 0xFFF) as i32 >> 2;
+        let yl = (w1 & 0xFFF) as i32 >> 2;
+        let s0 = (w2 >> 16) as i16 as f32 / 32.0;
+        let t0 = (w2 & 0xFFFF) as i16 as f32 / 32.0;
+        let dsdx = (w3 >> 16) as i16 as f32 / 1024.0;
+        let dtdy = (w3 & 0xFFFF) as i16 as f32 / 1024.0;
+        let x0 = xh.max(self.scissor[0]);
+        let y0 = yh.max(self.scissor[1]);
+        let x1 = xl.min(self.scissor[2]).min(self.cimg_width as i32);
+        let y1 = yl.min(self.scissor[3]).min(480);
+        self.rects += 1;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let u = s0 + (x - xh) as f32 * dsdx;
+                let v = t0 + (y - yh) as f32 * dtdy;
+                let ui = (u.floor() as i64).rem_euclid(self.tile_w as i64) as usize;
+                let vi = (v.floor() as i64).rem_euclid(self.tile_h as i64) as usize;
+                let t = be16(&self.tmem, (vi * self.tile_w + ui) * 2);
+                if t & 1 == 0 {
+                    continue;
+                }
+                let c = [((t >> 11) & 31) as f32 * 8.0, ((t >> 6) & 31) as f32 * 8.0, ((t >> 1) & 31) as f32 * 8.0];
                 self.put(ram, x, y, c);
             }
         }
